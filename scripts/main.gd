@@ -17,6 +17,7 @@ const MIN_TRACKING_PAN_SPEED := 900.0
 const MIN_CREATURE_CLICK_RADIUS := 14.0
 const CREATURE_CLICK_PADDING := 12.0
 const CREATURE_SEPARATION_GAP := 2.0
+const CORNER_BLEND_RADII: Array[float] = [200.0, 120.0, 72.0, 40.0, 24.0, 12.0]
 const STEER_ANGLE_DEGREES := 15.0
 const STEER_ANGLE_STEPS := 6
 const STEER_CREATURE_LOOKAHEAD := 26.0
@@ -1242,7 +1243,11 @@ func _plan_route(
 		if route.is_empty():
 			return empty_route
 		var waypoints := _smooth_route_from(
-			token.global_position, route, token.physical_radius_pixels
+			token.global_position,
+			route,
+			token.physical_radius_pixels,
+			target_position,
+			crowd
 		)
 		if not waypoints.is_empty():
 			waypoints[-1] = target_position
@@ -1697,7 +1702,11 @@ func _segment_has_terrain_clearance(
 
 
 func _smooth_route_from(
-	start_position: Vector2, route_cells: Array[Vector2i], physical_radius: float
+	start_position: Vector2,
+	route_cells: Array[Vector2i],
+	physical_radius: float,
+	target_position: Vector2 = Vector2.INF,
+	crowd: PathCrowd = null
 ) -> Array[Vector2]:
 	var waypoints: Array[Vector2] = []
 	if route_cells.is_empty():
@@ -1706,10 +1715,14 @@ func _smooth_route_from(
 	var raw_points: Array[Vector2] = [start_position]
 	for cell in route_cells:
 		raw_points.append(_cell_to_screen(cell))
+	if target_position.is_finite():
+		raw_points[-1] = target_position
+	var pulled := _pull_string(raw_points, physical_radius, crowd)
 
 	# Remove points along a straight run so turns are rounded instead of stopping
 	# at every tile center.
 	var corners: Array[Vector2] = [raw_points[0]]
+	raw_points = pulled
 	for index in range(1, raw_points.size() - 1):
 		var previous := corners[corners.size() - 1]
 		var current := raw_points[index]
@@ -1721,27 +1734,66 @@ func _smooth_route_from(
 			corners.append(current)
 	corners.append(raw_points[-1])
 
-	for index in range(1, corners.size() - 1):
-		var previous := corners[index - 1]
-		var corner := corners[index]
-		var following := corners[index + 1]
-		var radius := minf(24.0, minf(previous.distance_to(corner), corner.distance_to(following)) * 0.48)
-		var entry := corner + (previous - corner).normalized() * radius
-		var exit_point := corner + (following - corner).normalized() * radius
-		waypoints.append(entry)
-		for sample in range(1, 9):
-			var t := float(sample) / 8.0
-			var inverse_t := 1.0 - t
-			var point := entry * inverse_t * inverse_t + corner * 2.0 * inverse_t * t + exit_point * t * t
-			waypoints.append(point)
-
-	waypoints.append(corners[-1])
+	# Wide blends make open-ground turns flow; tighter ones are fallbacks where
+	# terrain is close.
+	for max_radius in CORNER_BLEND_RADII:
+		waypoints = _round_corners(corners, max_radius)
+		if _waypoints_are_traversable(start_position, waypoints, physical_radius):
+			return waypoints
+	waypoints = pulled.slice(1)
 	if not _waypoints_are_traversable(start_position, waypoints, physical_radius):
 		waypoints.clear()
 		for cell in route_cells:
 			waypoints.append(_cell_to_screen(cell))
-		if not _waypoints_are_traversable(start_position, waypoints, physical_radius):
-			waypoints.clear()
+	if not _waypoints_are_traversable(start_position, waypoints, physical_radius):
+		waypoints.clear()
+	return waypoints
+
+
+# Walks the cell route but cuts straight across open ground: each leg goes to the
+# farthest route point that is still terrain-safe, so paths are not tied to cell
+# centres.
+func _pull_string(
+	points: Array[Vector2], physical_radius: float, crowd: PathCrowd
+) -> Array[Vector2]:
+	var result: Array[Vector2] = [points[0]]
+	var anchor_index := 0
+	while anchor_index < points.size() - 1:
+		var next_index := anchor_index + 1
+		for candidate in range(points.size() - 1, anchor_index, -1):
+			var from_point := result[-1]
+			var to_point := points[candidate]
+			if crowd != null and crowd.blocks_segment(from_point, to_point):
+				continue
+			var leg: Array[Vector2] = [to_point]
+			if _waypoints_are_traversable(from_point, leg, physical_radius):
+				next_index = candidate
+				break
+		result.append(points[next_index])
+		anchor_index = next_index
+	return result
+
+
+func _round_corners(corners: Array[Vector2], max_radius: float) -> Array[Vector2]:
+	var waypoints: Array[Vector2] = []
+	for index in range(1, corners.size() - 1):
+		var previous := corners[index - 1]
+		var corner := corners[index]
+		var following := corners[index + 1]
+		var radius := minf(
+			max_radius, minf(previous.distance_to(corner), corner.distance_to(following)) * 0.5
+		)
+		var entry := corner + (previous - corner).normalized() * radius
+		var exit_point := corner + (following - corner).normalized() * radius
+		var samples := maxi(8, ceili(radius / 3.0))
+		waypoints.append(entry)
+		for sample in range(1, samples + 1):
+			var t := float(sample) / samples
+			var inverse_t := 1.0 - t
+			waypoints.append(
+				entry * inverse_t * inverse_t + corner * 2.0 * inverse_t * t + exit_point * t * t
+			)
+	waypoints.append(corners[-1])
 	return waypoints
 
 
