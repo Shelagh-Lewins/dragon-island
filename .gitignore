@@ -1,0 +1,6 @@
+.godot/
+.import/
+exports/
+build/
+.DS_Store
+Thumbs.db

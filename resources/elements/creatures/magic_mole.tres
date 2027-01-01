@@ -1,0 +1,17 @@
+[gd_resource type="Resource" script_class="CreatureDefinition" load_steps=5 format=3]
+
+[ext_resource type="Script" uid="uid://5ku3me34281l" path="res://scripts/data/creature_definition.gd" id="1"]
+[ext_resource type="Texture2D" uid="uid://ix4g3axent0" path="res://assets/creatures/magic_mole.svg" id="2"]
+[ext_resource type="Resource" path="res://resources/elements/creatures/magic_mole_stats.tres" id="3"]
+[ext_resource type="PackedScene" path="res://scenes/creatures/creature_token.tscn" id="4"]
+
+[resource]
+script = ExtResource("1")
+faction = &"denizen"
+can_dig = true
+id = &"magic_mole"
+preview = ExtResource("2")
+scene = ExtResource("4")
+stats = ExtResource("3")
+dig_seconds = 1.25
+vision_radius = 4

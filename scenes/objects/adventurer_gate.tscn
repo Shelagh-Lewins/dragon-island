@@ -1,0 +1,7 @@
+[gd_scene load_steps=3 format=3]
+
+[ext_resource type="PackedScene" path="res://scenes/objects/gate_object.tscn" id="1_gate"]
+[ext_resource type="Resource" path="res://resources/elements/objects/adventurer_gate.tres" id="2_definition"]
+
+[node name="AdventurerGate" instance=ExtResource("1_gate")]
+definition = ExtResource("2_definition")

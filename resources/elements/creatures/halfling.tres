@@ -1,0 +1,17 @@
+[gd_resource type="Resource" script_class="CreatureDefinition" load_steps=6 format=3]
+
+[ext_resource type="Script" path="res://scripts/data/creature_definition.gd" id="1"]
+[ext_resource type="Texture2D" path="res://assets/creatures/halfling.svg" id="2"]
+[ext_resource type="Resource" path="res://resources/elements/creatures/halfling_stats.tres" id="3"]
+[ext_resource type="Resource" path="res://resources/elements/attacks/dagger.tres" id="4"]
+[ext_resource type="PackedScene" path="res://scenes/creatures/creature_token.tscn" id="5"]
+
+[resource]
+script = ExtResource("1")
+id = &"halfling"
+preview = ExtResource("2")
+scene = ExtResource("5")
+faction = &"adventurer"
+stats = ExtResource("3")
+attack = ExtResource("4")
+vision_radius = 4

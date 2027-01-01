@@ -1,0 +1,121 @@
+# Dragon Island: First Playable Prototype
+
+**Purpose:** Explore the core gameplay and Godot as a possible production engine in one small, playable, browser-distributed slice.
+
+This builds on [the project overview](../01_OVERVIEW.md) and [the engine comparison and current plan](01_WORKING_NOTES.md). Godot is provisional; itch.io is the initial browser target. This is a plan, not a commitment to all proposed rules below.
+
+## What the prototype should answer
+
+- Is digging and gradually opening a dungeon satisfying in an isometric view?
+- Can the player understand where denizens can move and how their needs change?
+- Does Denizen-sourced vision make patrol orders useful for exploring and monitoring the dungeon?
+- Do development and defense form an interesting loop without making conquest the focus?
+- Can the chosen Godot workflow produce and deliver this game cleanly to itch.io, including on a representative mobile browser?
+
+## Prototype boundary
+
+Build a small, hand-authored playable level and include a second selectable layout, Deeper, to exercise reuse of the shared element types. The game begins without a worker; its Denizen Gate provides the same sight as a Denizen, and a Magic Mole arrives from it after about five seconds. A Goblin follows ten seconds later. The Halfling's twenty-second arrival timer starts only after the player explores the Adventurer Gate. A creature leaves a Gate only when an adjacent open cell is available. The Goblin and Halfling then move and fight automatically with daggers. The Halfling prioritizes the Mole; the Goblin can defeat the Halfling. The Mole can dig rock, but only on tiles the player has selected for digging. Areas currently visible to a Denizen or Denizen Gate appear at full brightness; explored areas outside current sight remain dimmed and show their last observed state; unexplored areas stay concealed. Patrol orders help reveal the Dungeon and keep areas in view. The player can pick up and drop Denizens, and can cast a summoning spell to direct all Denizens toward a chosen tile. When Denizens see or hear an enemy, Aggressive Denizens move toward it and Non-Aggressive Denizens move away. The player should uncover a resource, use it to create or improve one room, attract enough additional Denizens to demonstrate both responses, and face one simple Adventurer incursion.
+
+Use placeholder art and generic denizen/Adventurer types. No character names or Dragon traits are established by this plan.
+
+**Out of scope:** campaign progression or portals between levels, outdoor platforms, procedural generation, multiple islands, Dragons, breeding, multiplayer, extensive economy, a full mod browser, and permanent dungeon destruction. The start screen and two hand-authored levels are for choosing and comparing maps, not a campaign system. Save/load can wait unless the slice proves it is essential to the loop.
+
+## First-slice play loop
+
+1. Inspect the mapped level and select a known rock tile for digging.
+2. The Magic Mole travels to and excavates only that selected tile; the cleared cell becomes traversable and may reveal a resource.
+3. Spend the resource to designate one useful room or place one furnishing.
+4. Meet a simple attraction condition and bring in enough Denizens to show Aggressive and Non-Aggressive behavior.
+5. Assign a Denizen a simple patrol through the passages to reveal new areas and maintain vision.
+6. Pick up and drop Denizens to reposition them, or cast the summoning spell to direct all Denizens toward a designated tile.
+7. An Adventurer enters through a clear, predictable route. Aggressive Denizens approach if they see or hear the Adventurer; Non-Aggressive Denizens move away. A basic trap and combat resolve the encounter.
+8. If the Denizens survive, continue developing the dungeon. If all Denizens die, the Adventurers win.
+
+The loop should be short enough to test in one session. If all Denizens die, the Adventurers win and the prototype shows that outcome. This does not decide the long-term fate of the Dungeon or its recovery options.
+
+## Build steps
+
+1. **Set temporary implementation defaults.** Record the minimum choices needed to make a small map, movement, digging, visibility, patrol, and commands work. Do not treat provisional sight ranges, path rules, spell settings, or AI priorities as settled design. Revisit them after the basic slice is playable.
+2. **Set up the Godot project and version control.** Start with Godot 4.8 Stable and GDScript. Godot is the prototype environment, not yet the production-engine choice.
+3. **Build the basic playable core first.** Show an isometric dungeon map, let the player select rock for digging, and have the Magic Mole travel continuously to and dig only selected rock. Include explicit pause and speed controls. Use placeholder visuals and simple defaults.
+4. **Author and expand one isometric level.** Use Godot's isometric TileSet/TileMapLayer tools for terrain. Separate terrain cells from placed objects, creatures, and level markers. The logical terrain grid is the source of truth for digging, movement, and vision.
+5. **Implement real-time vision.** Denizen Gates provide the same sight radius and obstruction rules as Denizens. Display areas currently visible to a Denizen or Denizen Gate at full brightness. Keep previously explored areas visible but dimmed outside current vision, showing their last observed state; conceal areas never explored. Make the difference between current vision and explored memory clear.
+6. **Implement selected-tile digging and discovery.** Let the player select one or more known rock cells for digging. Only player-selected cells may be dug. Open a cell on completion, reveal a data-defined resource where applicable, and update walkability and visibility immediately.
+7. **Implement continuous grid movement and direct handling.** Add pathfinding for the Mole, then let the player pick up and drop Denizens elsewhere on the level. Show clear feedback for unreachable destinations.
+8. **Implement patrol orders.** Let the player set a simple patrol route through accessible cells. Patrolling Denizens move continuously and update the visible area as they go.
+9. **Implement the summoning spell.** Casting it on a tile directs every Denizen on the level toward that target, subject to pathfinding.
+10. **Add recruitment and threat responses.** Attract enough Denizens to demonstrate both dispositions. Aggressive Denizens pursue Adventurers they detect; Non-Aggressive Denizens flee from detected Adventurers. Keep sight/hearing rules simple and visible.
+11. **Add the development reward and Adventurer encounter.** Let the player spend the resource on one room or furnishing. Use an Adventurer Gate as the entry route, one basic trap, and simple combat. Show health and outcome clearly. When all Denizens die, end with a clear Adventurer victory state; leave recovery mechanics for later.
+12. **Complete and review the basic gameplay prototype.** Add only the UI needed for vision, digging selection, pick-up/drop, patrol, summoning, needs, resources, pause/speed, and feedback. Play the full slice locally and record what felt engaging, confusing, and difficult to build.
+13. **Test delivery and choose the production engine later.** After the basic prototype is playable, export it for itch.io, test desktop and the agreed mobile target, and record cold/warm load results. Compare Godot and Defold using the playable prototype and delivery evidence; continue in Godot or make a small Defold spike/port before deciding.
+
+## Agreed basics and provisional defaults
+
+| Decision | Rule or working default | Details to tune later |
+| --- | --- | --- |
+| Starting worker | One Magic Mole, able to dig rock; arrives from a Denizen Gate after about five seconds | Confirmed. Establishes the first player-to-worker order loop after a brief arrival delay. |
+| Time | Continuous real-time movement and simulation, with pause and speed controls | Confirmed direction and prototype requirement. Only the explicit pause control stops time; in-game menus do not pause. Tune speed steps during playtesting. |
+| Visibility | A Denizen Gate and Denizens provide sight; visible areas are fully lit, explored areas outside current sight are dimmed with their last observed state, and unexplored areas are concealed | Confirmed. Gates use the Denizen sight radius and blocking rules. |
+| Digging | Player selects each rock tile; the Magic Mole only digs selected tiles | Confirmed. Adamant is indestructible; the Mole does not choose rock to dig on its own. |
+| Special terrain and objects | Adamant is indestructible terrain. Denizen and Adventurer Gates are objects placed on open ground. | Gates are passable; their cell remains walkable. The Denizen Gate provides sight and the Mole's arrival point. Adventurer arrival behavior is added with the first incursion. |
+| Direct handling | Player can pick up a Denizen and drop it elsewhere; select a Denizen before issuing map orders and click it again to deselect | Selecting first makes it clear which Denizen receives a move or dig order. Exact pickup/drop input and valid locations need defining. |
+| Patrol | The player must explicitly order a Denizen to patrol; patrol is not automatic | Include a simple route in the first slice to test exploration and maintaining visibility. Exact route setup and interruption behavior are provisional. |
+| Summoning spell | Cast on a tile to direct all Denizens toward it | Confirmed. Scope/range, cost, cooldown, and behavior when interrupted remain open. |
+| Threat response | Aggressive Denizens move toward enemies they see or hear; Non-Aggressive Denizens move away | Confirmed. The first slice needs at least one of each disposition. Define simple, readable perception rules. |
+| Navigation | Grid pathfinding guides continuous movement; diagonal routes and rounded turns keep movement from looking tile-stepped | Confirmed for the slice. Keep movement inside open cells and update walkability when rock is dug. |
+| Content data | Keep denizen, resource, room, furnishing, and Adventurer definitions in a small external data format; keep the authored level in Godot initially | Tests data-driven rules without building mod distribution too early. Browser mod import is a separate problem. |
+| Attraction | One explicit room/furnishing condition attracts enough Denizens to demonstrate both dispositions | Makes the development reward understandable and tests both threat responses; exact total roster is still open. |
+| Combat | Automatic, short encounter with visible health and one basic trap | Tests pressure and defense without turning the prototype into a tactics game. |
+| First combatants | A Goblin Denizen emerges from the Denizen Gate; a Halfling Adventurer emerges from the Adventurer Gate. Both automatically seek enemies and attack in hand-to-hand range with a dagger. | Confirmed first playable pass. The Halfling prioritizes the Magic Mole; the Goblin can defeat the Halfling. If a Gate has no adjacent open cell, its creature waits until one becomes available. |
+| Combat stats | Per-creature maximum health, attack damage, defence, walk speed, and run speed; defence subtracts from incoming damage. | Confirmed data model and damage rule. Initial numeric values are editable placeholders for tuning. |
+| Loss | All Denizens dead means an Adventurer victory | This is the first-prototype rule. Island-specific defeat conditions and recovery (for example, retaking a Dungeon with a small force, losing a magic item, or a key Denizen being defeated) are later design work. |
+| Art | Temporary tiles and simple readable tokens | Test map readability and interaction before commissioning a visual style. |
+
+## Level elements and authoring structure
+
+Keep reusable element definitions separate from their placements in a level. Definitions use stable keys (for example, `rock`, `denizen_gate`, and `magic_mole`); the key is the editor-facing label and the ID used by game logic. A placement records where an element is and any per-instance state.
+
+| Category | Level representation | Examples and responsibilities |
+| --- | --- | --- |
+| Terrain | One or more `TileMapLayer` nodes backed by the shared terrain TileSet; each cell has a terrain key and rules | Rock, open ground, Adamant, and later water or lava; terrain definitions describe walkability, diggability, and vision blocking. |
+| Decoration | Separate TileMapLayers with no gameplay rules | Floor marks, rubble, or visual variations that can overlap terrain. |
+| Objects | Cell-aligned objects use a separate `Objects` TileMapLayer backed by a TileSet Scenes Collection; more complex or freeform objects can be placed as scene instances | Gates, doors, traps, furnishings, and other things with behavior or per-instance state. A Gate is painted on open terrain; its cell remains walkable and the Gate supplies its arrival point and faction. |
+| Creatures | Scene instances under a `Creatures` node, using creature definitions and individual state | Denizens and Adventurers. Movement, health, needs, and identity belong to the instance, not to a terrain tile. |
+| Markers and zones | Editor markers or saved level data | Spawn locations, portals, patrol paths, room boundaries, and objectives. Buried resources are cell features revealed by digging. |
+
+Each level is its own Godot scene with organized `Terrain`, `Decorations`, `Objects`, `Creatures`, and `Markers` children. Shared type definitions are Godot Resources; the level scene stores placements. Campaign/runtime save data is separate and can be added later. Keep one atlas for terrain and use a separate TileSet Scenes Collection for cell-aligned object scenes. Use TileSet Terrain Sets only when automatic visual joining is useful, not as the game's general category or object system. The editor's Level Palette lists stable keys and previews by category. Paint terrain and Gates in their respective TileMapLayers; place mobile creatures under their scene-tree group.
+
+The catalog and typed Resource schema cover Terrain, Objects, Creatures, Traps, Decorations, and Markers. The first level contains definitions for Rock, Open Ground, Adamant, both Gates, and the Magic Mole. Both Gates are scene collection tiles painted on open-ground cells in the Objects TileMapLayer. Additional creatures, traps, decorations, and markers can be added as their first level-design or gameplay need appears.
+
+## Prototype acceptance criteria
+
+- The starting Magic Mole can receive a dig order, navigate to rock, excavate it, and reveal a resource.
+- The game starts without a Mole; the Denizen Gate reveals its nearby area, and after about five seconds a Mole appears there.
+- The Goblin and Halfling emerge from their matching Gates when an adjacent open tile is available, then pursue and attack opposing creatures with their dagger attack. Individual health, attack damage, defence, and movement speeds come from editable type Resources copied to each creature instance.
+- Defence reduces incoming damage. A Halfling can defeat the Mole, and a Goblin can defeat the Halfling; defeating every Denizen gives the Adventurer side the win.
+- The Magic Mole does not dig an unselected tile.
+- The player can pick up and drop Denizens, and the summoning spell directs all Denizens toward its selected tile.
+- Denizen Gates and Denizens reveal nearby areas; currently visible areas are bright, explored areas outside current sight are dimmed with remembered terrain, and unexplored areas are concealed. A Denizen patrol can reveal new areas and maintain current visibility.
+- The slice demonstrates an Aggressive Denizen pursuing a detected Adventurer and a Non-Aggressive Denizen moving away from one.
+- A player can collect a resource, build one useful room/furnishing, attract enough Denizens to demonstrate both dispositions, and resolve one Adventurer encounter.
+- Denizens can find paths through open cells, stop at blocked routes, and respond correctly when the player opens new cells.
+- The key rules and content values can be changed without rewriting the core interaction code.
+- After the gameplay prototype is ready for delivery evaluation, the game runs from its itch.io HTML5 embed with no missing files, path errors, or unusable viewport on the agreed desktop and mobile targets.
+- Record actual cold-cache download size, time to first interaction, and warm-load behavior. Set the acceptable load budget after choosing target devices and connection conditions; engine-size comparisons alone are not the pass/fail test.
+- The session produces enough evidence to decide whether the loop and Godot workflow merit another milestone.
+
+## Decisions to revisit after the basics are playable
+
+Use simple, documented temporary defaults to get the core map, movement, digging, visibility, and commands working. These questions are deliberately not prerequisites for starting; answer them through playtesting and engine experience.
+
+- Which phone/browser and connection represent the minimum supported mobile target?
+- What kind of trap best tests the defense idea in this slice?
+- What simple sight and hearing ranges make threat responses readable?
+- What simple vision rules should the prototype use for line of sight and rock/wall occlusion?
+- How does the player define a patrol route, and how is it interrupted or resumed?
+- Can the player queue multiple dig tiles, and how does the Magic Mole choose among them?
+- How do direct pickup/drop, summoning, and threat responses take priority when they conflict?
+- What is the spell's range, cost, and cooldown, if any?
+- Which additional Denizen types demonstrate Aggressive and Non-Aggressive behavior?
+- What recovery options and additional loss conditions should apply to different Islands?
+- What cold-load and first-interaction budget is acceptable on itch.io?
