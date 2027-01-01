@@ -11,3 +11,5 @@ aggression = 0.65
 walk_speed = 112.0
 run_speed = 168.0
 physical_diameter_m = 0.25
+self_preservation = 0.25
+idle_behaviour = "stay"

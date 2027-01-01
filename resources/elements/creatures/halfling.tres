@@ -16,3 +16,4 @@ stats = ExtResource("3")
 attack = ExtResource("4")
 vision_radius = 4
 sprite_body_diameter_pixels = 30.0
+preferred_target_ids = Array[StringName]([&"magic_mole"])

@@ -18,6 +18,9 @@ const STUCK_CHECK_SECONDS := 0.5
 const STUCK_MIN_PROGRESS_RATIO := 0.3
 const MAX_STUCK_REPLANS := 3
 const CREATURE_PATH_PENALTY := 400.0
+# Time spent per frame on queued stuck replans.
+const REPLAN_BUDGET_USEC := 3000
+const BUCKET_SIZE := 64.0
 const NO_CELL := NavigationGrid.NO_CELL
 const MAX_MOVEMENT_STEP := NavigationGrid.MAX_MOVEMENT_STEP
 
@@ -26,10 +29,70 @@ var grid: NavigationGrid
 var creatures_source: Callable
 # Callable(token: CreatureToken) -> bool: the creature may be asked to step aside.
 var is_idle: Callable
+var pending_replans: Array[CreatureToken] = []
+var pending_routes: Array[Dictionary] = []
+# Spatial hash of creatures: bucket key -> Array[CreatureToken]. Rebuilt once per
+# frame and updated whenever the navigator moves a creature, so queries are exact.
+var creature_buckets: Dictionary = {}
+var creature_bucket_keys: Dictionary = {}
+var largest_creature_radius := 0.0
 
 
 func _init(navigation_grid: NavigationGrid) -> void:
 	grid = navigation_grid
+
+
+func bucket_key(world_position: Vector2) -> Vector2i:
+	return Vector2i((world_position / BUCKET_SIZE).floor())
+
+
+func rebuild_creature_index() -> void:
+	creature_buckets.clear()
+	creature_bucket_keys.clear()
+	largest_creature_radius = 0.0
+	for token: CreatureToken in creatures_source.call():
+		add_to_creature_index(token)
+
+
+func add_to_creature_index(token: CreatureToken) -> void:
+	var key := bucket_key(token.global_position)
+	if not creature_buckets.has(key):
+		creature_buckets[key] = []
+	creature_buckets[key].append(token)
+	creature_bucket_keys[token] = key
+	largest_creature_radius = maxf(largest_creature_radius, token.physical_radius_pixels)
+
+
+func update_creature_bucket(token: CreatureToken) -> void:
+	var key := bucket_key(token.global_position)
+	var old_key: Variant = creature_bucket_keys.get(token)
+	if old_key == null:
+		add_to_creature_index(token)
+		return
+	if old_key == key:
+		return
+	creature_buckets[old_key].erase(token)
+	if not creature_buckets.has(key):
+		creature_buckets[key] = []
+	creature_buckets[key].append(token)
+	creature_bucket_keys[token] = key
+
+
+# Creatures that could be within `reach` pixels of a point, plus the largest creature
+# radius, so callers can still apply their own exact distance tests.
+func creatures_near(world_position: Vector2, reach: float) -> Array[CreatureToken]:
+	var result: Array[CreatureToken] = []
+	var margin := reach + largest_creature_radius + CREATURE_SEPARATION_GAP
+	var low := bucket_key(world_position - Vector2(margin, margin))
+	var high := bucket_key(world_position + Vector2(margin, margin))
+	for x in range(low.x, high.x + 1):
+		for y in range(low.y, high.y + 1):
+			var bucket: Variant = creature_buckets.get(Vector2i(x, y))
+			if bucket != null:
+				for other: CreatureToken in bucket:
+					if not other.is_dead:
+						result.append(other)
+	return result
 
 
 func advance_along_waypoints(
@@ -52,6 +115,7 @@ func advance_along_waypoints(
 			break
 		token.movement_direction = direction
 		token.global_position += direction * step_distance
+		update_creature_bucket(token)
 		token.is_moving = true
 		remaining_distance -= step_distance
 		release_gate_exit(token)
@@ -115,7 +179,7 @@ func creature_blocking_corridor(
 	var finish := start + direction * STEER_CREATURE_LOOKAHEAD
 	var nearest: CreatureToken
 	var nearest_distance := INF
-	for other: CreatureToken in creatures_source.call():
+	for other: CreatureToken in creatures_near(token.global_position, STEER_CREATURE_LOOKAHEAD):
 		if other == token or other == ignored or not other.visible:
 			continue
 		var minimum_distance := (
@@ -141,7 +205,9 @@ func can_step(token: CreatureToken, direction: Vector2, step_distance: float) ->
 	var candidate_position := token.global_position + direction * step_distance
 	if not can_traverse_position(token, candidate_position):
 		return false
-	for other: CreatureToken in creatures_source.call():
+	for other: CreatureToken in creatures_near(
+		token.global_position, step_distance + token.physical_radius_pixels
+	):
 		if other == token or not other.visible:
 			continue
 		var minimum_distance := (
@@ -174,10 +240,56 @@ func update_stuck_state(token: CreatureToken, movement_speed: float, time_step: 
 	if ask_idle_creature_to_make_way(token):
 		return
 	token.replan_count += 1
-	if token.replan_count > MAX_STUCK_REPLANS or not replan_around_creatures(token):
-		token.waypoints.clear()
-		token.replan_count = 0
-		route_abandoned.emit(token)
+	if token.replan_count > MAX_STUCK_REPLANS:
+		abandon_route(token)
+	elif not pending_replans.has(token):
+		# The creature keeps steering along its current route until the replan runs.
+		pending_replans.append(token)
+
+
+func abandon_route(token: CreatureToken) -> void:
+	token.waypoints.clear()
+	token.replan_count = 0
+	route_abandoned.emit(token)
+
+
+# Runs queued replans until the time budget is spent; at least one always runs, so
+# the queue cannot starve. Call once per frame.
+func process_replans(budget_usec: int = REPLAN_BUDGET_USEC) -> void:
+	var started := Time.get_ticks_usec()
+	grid.advance_region_builds(budget_usec)
+	while not pending_routes.is_empty():
+		var job: Dictionary = pending_routes[0]
+		var token: CreatureToken = job["token"]
+		if not is_instance_valid(token) or token.is_dead:
+			pending_routes.pop_front()
+			continue
+		var search: PathSearch = job["search"]
+		var remaining := budget_usec - (Time.get_ticks_usec() - started)
+		if remaining <= 0:
+			return
+		if not job.has("finisher"):
+			if not search.run(remaining):
+				return
+			job["finisher"] = RouteFinisher.new(
+				grid, search, token.global_position, job["target"], token.physical_radius_pixels
+			)
+			remaining = budget_usec - (Time.get_ticks_usec() - started)
+			if remaining <= 0:
+				return
+		var finisher: RouteFinisher = job["finisher"]
+		if not finisher.run(remaining):
+			return
+		pending_routes.pop_front()
+		(job["on_done"] as Callable).call(finisher.waypoints)
+	while not pending_replans.is_empty():
+		if Time.get_ticks_usec() - started >= budget_usec:
+			return
+		var token: CreatureToken = pending_replans.pop_front()
+		if is_instance_valid(token) and not token.is_dead and not token.waypoints.is_empty():
+			if not replan_around_creatures(token):
+				abandon_route(token)
+
 
 # A creature standing still in the way steps aside, like a person in a corridor.
 func ask_idle_creature_to_make_way(token: CreatureToken) -> bool:
@@ -185,7 +297,9 @@ func ask_idle_creature_to_make_way(token: CreatureToken) -> bool:
 	var heading := (token.waypoints[0] - token.global_position).normalized()
 	var blocker: CreatureToken
 	var blocker_distance := INF
-	for other: CreatureToken in creatures_source.call():
+	for other: CreatureToken in creatures_near(
+		token.global_position, STEER_CREATURE_LOOKAHEAD + token.physical_radius_pixels
+	):
 		if other == token or not other.visible or not is_idle.call(other):
 			continue
 		var to_other := other.global_position - token.global_position
@@ -272,25 +386,64 @@ func plan_route(
 	if start_cell == destination_cell:
 		var direct_route: Array[Vector2] = [target_position]
 		return direct_route
-	# Straight-line shortcuts are checked from cell centres, so a creature that is
-	# off-centre can fail smoothing; the full cell route is the reliable fallback.
-	for simplify in [true, false]:
-		var route := grid.find_path(
-			start_cell, destination_cell, token.physical_radius_pixels, crowd, simplify
-		)
-		if route.is_empty():
-			return empty_route
-		var waypoints := grid.smooth_route_from(
-			token.global_position,
-			route,
-			token.physical_radius_pixels,
-			target_position,
-			crowd
-		)
-		if not waypoints.is_empty():
-			waypoints[-1] = target_position
-			return waypoints
-	return empty_route
+	if not grid.may_be_reachable(start_cell, destination_cell, token.physical_radius_pixels):
+		return empty_route
+	var search := PathSearch.new(
+		grid, start_cell, destination_cell, token.physical_radius_pixels, crowd
+	)
+	search.run()
+	return finish_route(token, search, target_position)
+
+
+# Turns a finished search into smoothed waypoints.
+func finish_route(
+	token: CreatureToken, search: PathSearch, target_position: Vector2
+) -> Array[Vector2]:
+	var finisher := RouteFinisher.new(
+		grid, search, token.global_position, target_position, token.physical_radius_pixels
+	)
+	finisher.run(0)
+	return finisher.waypoints
+
+
+# Queues a route request; on_done(route: Array[Vector2]) is called when it is
+# ready (empty if unreachable). A newer request from the same creature replaces
+# an older one.
+func request_route(
+	token: CreatureToken, destination_cell: Vector2i, target_position: Vector2, on_done: Callable
+) -> void:
+	cancel_route_request(token)
+	var start_cell := grid.screen_to_cell(token.global_position)
+	if start_cell == destination_cell:
+		var direct_route: Array[Vector2] = [target_position]
+		on_done.call(direct_route)
+		return
+	if not grid.may_be_reachable(start_cell, destination_cell, token.physical_radius_pixels):
+		var no_route: Array[Vector2] = []
+		on_done.call(no_route)
+		return
+	pending_routes.append(
+		{
+			"token": token,
+			"search": PathSearch.new(grid, start_cell, destination_cell, token.physical_radius_pixels),
+			"target": target_position,
+			"on_done": on_done,
+		}
+	)
+
+
+func cancel_route_request(token: CreatureToken) -> void:
+	for index in range(pending_routes.size() - 1, -1, -1):
+		if pending_routes[index]["token"] == token:
+			pending_routes.remove_at(index)
+
+
+func has_route_request(token: CreatureToken) -> bool:
+	for job: Dictionary in pending_routes:
+		if job["token"] == token:
+			return true
+	return false
+
 
 func can_traverse_position(token: CreatureToken, candidate_position: Vector2) -> bool:
 	var current_cell := grid.screen_to_cell(token.global_position)
@@ -307,7 +460,7 @@ func can_traverse_position(token: CreatureToken, candidate_position: Vector2) ->
 	)
 
 func has_room_for_creature(token: CreatureToken, candidate: Vector2) -> bool:
-	for other: CreatureToken in creatures_source.call():
+	for other: CreatureToken in creatures_near(candidate, token.physical_radius_pixels):
 		if other == token or not other.visible:
 			continue
 		var minimum_distance := (

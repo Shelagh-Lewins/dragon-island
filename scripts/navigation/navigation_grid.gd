@@ -7,7 +7,14 @@ const TILE_WIDTH := 72.0
 const TILE_HEIGHT := 36.0
 const NO_CELL := Vector2i(-1, -1)
 const MAX_MOVEMENT_STEP := 4.0
+# Longest cell-to-cell edge; clearance is measured out to this distance.
+const CLEARANCE_CAP := TILE_WIDTH
+const CLEARANCE_SCAN_CELLS := 4
+# Creatures at least this large use the exact sampled check only.
+const FAST_CLEARANCE_MAX_RADIUS := TILE_HEIGHT
 const CORNER_BLEND_RADII: Array[float] = [200.0, 120.0, 72.0, 40.0, 24.0, 12.0]
+# Longest shortcut tried along a route, in route points; bounds smoothing cost on long routes.
+const ROUTE_SHORTCUT_WINDOW := 24
 const PATH_DIRECTIONS := [
 	Vector2i.LEFT, Vector2i.RIGHT, Vector2i.UP, Vector2i.DOWN,
 	Vector2i(-1, -1), Vector2i(1, -1), Vector2i(-1, 1), Vector2i(1, 1),
@@ -18,6 +25,7 @@ var map_width := 0
 var map_height := 0
 # Callable() -> Vector2: size of the view the map is centred in.
 var view_size_provider: Callable
+var cached_view_size := Vector2.ZERO
 # Callable(cell: Vector2i) -> bool: terrain alone allows walking here.
 var terrain_walkable: Callable
 # Callable(cell: Vector2i) -> bool: a solid object (such as a Gate) occupies the cell.
@@ -26,6 +34,12 @@ var object_blocks_movement: Callable
 # Terrain-derived caches; call invalidate_caches() whenever terrain or objects change.
 var traverse_cache: Dictionary = {}
 var walkable_cache: Dictionary = {}
+# Cell centre -> distance to the nearest blocked cell (capped); built lazily.
+var clearance_cache: Dictionary = {}
+# Creature radius -> {cell: region id}; cells in the same region can reach each other.
+var region_cache: Dictionary = {}
+var wanted_region_radii: Array[float] = []
+var region_build: Dictionary = {}
 
 
 # Binary min-heap of cells ordered by path cost; stale entries are skipped by the caller.
@@ -82,12 +96,148 @@ func configure_map(origin: Vector2i, width: int, height: int) -> void:
 	map_origin = origin
 	map_width = width
 	map_height = height
+	refresh_view_size()
 	invalidate_caches()
+
+
+# Call whenever the viewport is resized; coordinates are cached for speed.
+func refresh_view_size() -> void:
+	if view_size_provider.is_valid():
+		cached_view_size = view_size_provider.call()
 
 
 func invalidate_caches() -> void:
 	traverse_cache.clear()
 	walkable_cache.clear()
+	clearance_cache.clear()
+	region_cache.clear()
+	region_build = {}
+
+
+# Only cells within the clearance window of a changed cell can be affected.
+func invalidate_around(cell: Vector2i) -> void:
+	traverse_cache.clear()
+	region_cache.clear()
+	region_build = {}
+	for x_offset in range(-CLEARANCE_SCAN_CELLS - 1, CLEARANCE_SCAN_CELLS + 2):
+		for y_offset in range(-CLEARANCE_SCAN_CELLS - 1, CLEARANCE_SCAN_CELLS + 2):
+			var nearby := cell + Vector2i(x_offset, y_offset)
+			walkable_cache.erase(nearby)
+			clearance_cache.erase(nearby)
+
+
+# False only when no route can exist for a creature of this radius, so impossible
+# orders are rejected without searching the whole connected area. Regions are built
+# in the background per radius (advance_region_builds) and rebuilt after terrain
+# changes; until they are ready, every order is allowed and A* decides.
+func may_be_reachable(start: Vector2i, goal: Vector2i, physical_radius: float) -> bool:
+	if not region_cache.has(physical_radius):
+		if not wanted_region_radii.has(physical_radius):
+			wanted_region_radii.append(physical_radius)
+		return true
+	var regions: Dictionary = region_cache[physical_radius]
+	# A start or goal outside every region (e.g. a creature standing in a Gate) is left to A*.
+	if not regions.has(start) or not regions.has(goal):
+		return true
+	return regions[start] == regions[goal]
+
+
+# Builds wanted regions until the time budget is spent (0 = finish them all).
+func advance_region_builds(budget_usec: int = 0) -> void:
+	var started := Time.get_ticks_usec()
+	while not wanted_region_radii.is_empty():
+		var radius: float = wanted_region_radii[0]
+		if region_cache.has(radius):
+			wanted_region_radii.pop_front()
+			continue
+		if region_build.is_empty() or region_build["radius"] != radius:
+			region_build = {
+				"radius": radius,
+				"regions": {},
+				"next_id": 0,
+				"scan": 0,
+				"stack": [] as Array[Vector2i],
+			}
+		if not step_region_build(started, budget_usec):
+			return
+		region_cache[radius] = region_build["regions"]
+		region_build = {}
+		wanted_region_radii.pop_front()
+
+
+# Returns true when the build in region_build is complete.
+func step_region_build(started: int, budget_usec: int) -> bool:
+	var radius: float = region_build["radius"]
+	var regions: Dictionary = region_build["regions"]
+	var stack: Array[Vector2i] = region_build["stack"]
+	var processed := 0
+	while true:
+		if stack.is_empty():
+			var scan: int = region_build["scan"]
+			var seed_cell := NO_CELL
+			while scan < map_width * map_height:
+				var candidate := map_origin + Vector2i(scan % map_width, scan / map_width)
+				scan += 1
+				if not regions.has(candidate) and is_walkable(candidate):
+					seed_cell = candidate
+					break
+			region_build["scan"] = scan
+			if seed_cell == NO_CELL:
+				return true
+			regions[seed_cell] = region_build["next_id"]
+			region_build["next_id"] += 1
+			stack.append(seed_cell)
+		var current: Vector2i = stack.pop_back()
+		for offset in PATH_DIRECTIONS:
+			var next_cell: Vector2i = current + offset
+			if regions.has(next_cell) or not can_traverse(current, next_cell, radius):
+				continue
+			regions[next_cell] = regions[current]
+			stack.append(next_cell)
+		processed += 1
+		if budget_usec > 0 and processed % 32 == 0:
+			if Time.get_ticks_usec() - started >= budget_usec:
+				return false
+	return true
+
+
+func clearance_at(cell: Vector2i) -> float:
+	if clearance_cache.has(cell):
+		return clearance_cache[cell]
+	var center := cell_to_screen(cell)
+	var nearest_squared := CLEARANCE_CAP * CLEARANCE_CAP
+	for x_offset in range(-CLEARANCE_SCAN_CELLS, CLEARANCE_SCAN_CELLS + 1):
+		for y_offset in range(-CLEARANCE_SCAN_CELLS, CLEARANCE_SCAN_CELLS + 1):
+			var other := cell + Vector2i(x_offset, y_offset)
+			if is_walkable(other):
+				continue
+			nearest_squared = minf(nearest_squared, squared_distance_to_cell_diamond(center, other))
+	var clearance := sqrt(nearest_squared)
+	clearance_cache[cell] = clearance
+	return clearance
+
+
+func squared_distance_to_cell_diamond(position: Vector2, cell: Vector2i) -> float:
+	var center := cell_to_screen(cell)
+	var offset := position - center
+	var half_width := TILE_WIDTH * 0.5
+	var half_height := TILE_HEIGHT * 0.5
+	if absf(offset.x) / half_width + absf(offset.y) / half_height <= 1.0:
+		return 0.0
+	var top := center + Vector2(0.0, -half_height)
+	var right := center + Vector2(half_width, 0.0)
+	var bottom := center + Vector2(0.0, half_height)
+	var left := center + Vector2(-half_width, 0.0)
+	return minf(
+		minf(
+			distance_squared_to_segment(position, top, right),
+			distance_squared_to_segment(position, right, bottom)
+		),
+		minf(
+			distance_squared_to_segment(position, bottom, left),
+			distance_squared_to_segment(position, left, top)
+		)
+	)
 
 
 func is_walkable(cell: Vector2i) -> bool:
@@ -103,6 +253,10 @@ func has_terrain_clearance(
 	position: Vector2, radius: float, allowed_blocked_cell: Vector2i = NO_CELL
 ) -> bool:
 	var center_cell := screen_to_cell(position)
+	if allowed_blocked_cell == NO_CELL and radius < FAST_CLEARANCE_MAX_RADIUS:
+		var offset_from_centre := position.distance_to(cell_to_screen(center_cell))
+		if clearance_at(center_cell) - offset_from_centre >= radius:
+			return true
 	# Cells two steps away are further than TILE_HEIGHT from anywhere in this cell.
 	var reach := 1 if radius < TILE_HEIGHT * 0.75 else 2
 	for x_offset in range(-reach, reach + 1):
@@ -151,60 +305,12 @@ func find_path(
 	crowd: PathCrowd = null,
 	simplify: bool = true
 ) -> Array[Vector2i]:
-	var empty_path: Array[Vector2i] = []
-	if start == goal:
-		return empty_path
-	if not is_walkable(goal):
-		return empty_path
-
-	var goal_screen := cell_to_screen(goal)
-	var frontier := CellHeap.new()
-	frontier.push(start, 0.0)
-	var previous: Dictionary = {start: NO_CELL}
-	var costs: Dictionary = {start: 0.0}
-	var visited: Dictionary = {}
-	var found := false
-	# Only a blocking object (such as a Gate) under the start needs exempting.
-	var allowed_start_cell := start if not is_walkable(start) else NO_CELL
-	while not frontier.is_empty():
-		var current := frontier.pop()
-		if visited.has(current):
-			continue
-		visited[current] = true
-		if current == goal:
-			found = true
-			break
-		for offset in PATH_DIRECTIONS:
-			var next_cell: Vector2i = current + offset
-			if (
-				not can_traverse(current, next_cell, physical_radius, allowed_start_cell)
-				or visited.has(next_cell)
-			):
-				continue
-			var edge_cost := cell_to_screen(current).distance_to(cell_to_screen(next_cell))
-			var new_cost := float(costs[current]) + edge_cost
-			if crowd != null and crowd.blocks_segment(
-				crowd.start_position if current == start else cell_to_screen(current),
-				cell_to_screen(next_cell)
-			):
-				new_cost += crowd.penalty
-			if new_cost >= float(costs.get(next_cell, 1.0e20)):
-				continue
-			costs[next_cell] = new_cost
-			previous[next_cell] = current
-			frontier.push(next_cell, new_cost + goal_screen.distance_to(cell_to_screen(next_cell)))
-
-	if not found:
-		return empty_path
-
-	var result: Array[Vector2i] = []
-	var cursor := goal
-	while cursor != start:
-		result.push_front(cursor)
-		cursor = previous[cursor]
-	if not simplify:
+	var search := PathSearch.new(self, start, goal, physical_radius, crowd)
+	search.run()
+	var result := search.cell_route()
+	if result.is_empty() or not simplify:
 		return result
-	return simplify_path(start, result, physical_radius, allowed_start_cell, crowd)
+	return simplify_path(start, result, physical_radius, search.allowed_start_cell, crowd)
 
 func simplify_path(
 	start: Vector2i,
@@ -218,7 +324,7 @@ func simplify_path(
 	var index := 0
 	while index < route.size():
 		var farthest := index
-		for candidate in range(route.size() - 1, index - 1, -1):
+		for candidate in range(mini(route.size() - 1, index + ROUTE_SHORTCUT_WINDOW), index - 1, -1):
 			if crowd != null and crowd.blocks_segment(
 				crowd.start_position if anchor == start else cell_to_screen(anchor),
 				cell_to_screen(route[candidate])
@@ -244,19 +350,13 @@ func line_is_clear(
 			return false
 	return true
 
-# Results depend only on terrain, so they are cached until a tile changes.
 func can_traverse(
 	from_cell: Vector2i,
 	to_cell: Vector2i,
 	physical_radius: float = 0.0,
 	allowed_blocked_cell: Vector2i = NO_CELL
 ) -> bool:
-	if physical_radius <= 0.0 or allowed_blocked_cell != NO_CELL:
-		return compute_can_traverse(from_cell, to_cell, physical_radius, allowed_blocked_cell)
-	var key := [from_cell, to_cell, snappedf(physical_radius, 0.01)]
-	if not traverse_cache.has(key):
-		traverse_cache[key] = compute_can_traverse(from_cell, to_cell, physical_radius, NO_CELL)
-	return traverse_cache[key]
+	return compute_can_traverse(from_cell, to_cell, physical_radius, allowed_blocked_cell)
 
 func compute_can_traverse(
 	from_cell: Vector2i,
@@ -276,12 +376,39 @@ func compute_can_traverse(
 			return false
 	if physical_radius <= 0.0:
 		return true
-	return segment_has_terrain_clearance(
-		cell_to_screen(from_cell),
-		cell_to_screen(to_cell),
-		physical_radius,
-		allowed_blocked_cell
-	)
+	if allowed_blocked_cell == NO_CELL and physical_radius < FAST_CLEARANCE_MAX_RADIUS:
+		# Distance to terrain changes by at most the distance moved, so centre
+		# clearances decide most edges without sampling along them.
+		var from_clearance := clearance_at(from_cell)
+		var to_clearance := clearance_at(to_cell)
+		if from_clearance < physical_radius or to_clearance < physical_radius:
+			return false
+		var edge_length := cell_to_screen(from_cell).distance_to(cell_to_screen(to_cell))
+		if (from_clearance + to_clearance - edge_length) * 0.5 >= physical_radius:
+			return true
+	if allowed_blocked_cell != NO_CELL:
+		return segment_has_terrain_clearance(
+			cell_to_screen(from_cell), cell_to_screen(to_cell), physical_radius, allowed_blocked_cell
+		)
+	# Sampling is only needed for tight edges; those results depend only on
+	# terrain, so they are cached until a tile changes.
+	var key := [from_cell, to_cell, snappedf(physical_radius, 0.01)]
+	if not traverse_cache.has(key):
+		traverse_cache[key] = segment_has_terrain_clearance(
+			cell_to_screen(from_cell), cell_to_screen(to_cell), physical_radius, NO_CELL
+		)
+	return traverse_cache[key]
+
+# Reference implementation without the clearance shortcut, for tests.
+func compute_can_traverse_exact(from_cell: Vector2i, to_cell: Vector2i, radius: float) -> bool:
+	if not inside_map(to_cell) or not is_walkable(to_cell):
+		return false
+	var dx := to_cell.x - from_cell.x
+	var dy := to_cell.y - from_cell.y
+	if dx != 0 and dy != 0:
+		if not is_walkable(Vector2i(from_cell.x + dx, from_cell.y)) or not is_walkable(Vector2i(from_cell.x, from_cell.y + dy)):
+			return false
+	return segment_has_terrain_clearance(cell_to_screen(from_cell), cell_to_screen(to_cell), radius, NO_CELL)
 
 func segment_has_terrain_clearance(
 	start: Vector2,
@@ -308,16 +435,34 @@ func smooth_route_from(
 	if route_cells.is_empty():
 		return waypoints
 
+	var raw_points := raw_route_points(start_position, route_cells, target_position)
+	var pulled := pull_string(raw_points, physical_radius, crowd)
+	return round_pulled_route(start_position, route_cells, pulled, physical_radius)
+
+
+func raw_route_points(
+	start_position: Vector2, route_cells: Array[Vector2i], target_position: Vector2
+) -> Array[Vector2]:
 	var raw_points: Array[Vector2] = [start_position]
 	for cell in route_cells:
 		raw_points.append(cell_to_screen(cell))
 	if target_position.is_finite():
 		raw_points[-1] = target_position
-	var pulled := pull_string(raw_points, physical_radius, crowd)
+	return raw_points
 
+
+# Second half of smoothing: round the corners of a pulled route and validate it.
+func round_pulled_route(
+	start_position: Vector2,
+	route_cells: Array[Vector2i],
+	pulled: Array[Vector2],
+	physical_radius: float
+) -> Array[Vector2]:
+	var waypoints: Array[Vector2] = []
+	var raw_points: Array[Vector2] = [start_position]
 	# Remove points along a straight run so turns are rounded instead of stopping
 	# at every tile center.
-	var corners: Array[Vector2] = [raw_points[0]]
+	var corners: Array[Vector2] = [start_position]
 	raw_points = pulled
 	for index in range(1, raw_points.size() - 1):
 		var previous := corners[corners.size() - 1]
@@ -354,19 +499,30 @@ func pull_string(
 	var result: Array[Vector2] = [points[0]]
 	var anchor_index := 0
 	while anchor_index < points.size() - 1:
-		var next_index := anchor_index + 1
-		for candidate in range(points.size() - 1, anchor_index, -1):
-			var from_point := result[-1]
-			var to_point := points[candidate]
-			if crowd != null and crowd.blocks_segment(from_point, to_point):
-				continue
-			var leg: Array[Vector2] = [to_point]
-			if waypoints_are_traversable(from_point, leg, physical_radius):
-				next_index = candidate
-				break
-		result.append(points[next_index])
-		anchor_index = next_index
+		anchor_index = pull_string_leg(points, result, anchor_index, physical_radius, crowd)
 	return result
+
+
+# Adds the farthest safe point from the anchor to `result`; returns its index.
+func pull_string_leg(
+	points: Array[Vector2],
+	result: Array[Vector2],
+	anchor_index: int,
+	physical_radius: float,
+	crowd: PathCrowd
+) -> int:
+	var next_index := anchor_index + 1
+	for candidate in range(mini(points.size() - 1, anchor_index + ROUTE_SHORTCUT_WINDOW), anchor_index, -1):
+		var from_point := result[-1]
+		var to_point := points[candidate]
+		if crowd != null and crowd.blocks_segment(from_point, to_point):
+			continue
+		var leg: Array[Vector2] = [to_point]
+		if waypoints_are_traversable(from_point, leg, physical_radius):
+			next_index = candidate
+			break
+	result.append(points[next_index])
+	return next_index
 
 func round_corners(corners: Array[Vector2], max_radius: float) -> Array[Vector2]:
 	var waypoints: Array[Vector2] = []
@@ -397,17 +553,40 @@ func waypoints_are_traversable(
 	var allowed_start_cell := (
 		start_cell if object_blocks_movement.call(start_cell) else NO_CELL
 	)
+	var can_leap := allowed_start_cell == NO_CELL and physical_radius < FAST_CLEARANCE_MAX_RADIUS
 	var previous_cell := start_cell
 	var previous_position := start_position
 	var has_left_start_cell := false
+	var step := MAX_MOVEMENT_STEP
 	for point in waypoints:
 		var segment := point - previous_position
-		var sample_count := maxi(1, ceili(segment.length() / MAX_MOVEMENT_STEP))
-		for sample in range(1, sample_count + 1):
-			var position := previous_position + segment * (float(sample) / sample_count)
+		var length := segment.length()
+		if length < 0.001:
+			continue
+		var direction := segment / length
+		var travelled := 0.0
+		while travelled < length:
+			travelled = minf(length, travelled + step)
+			var position := previous_position + direction * travelled
 			var current_cell := screen_to_cell(position)
 			if not has_terrain_clearance(position, physical_radius, allowed_start_cell):
 				return false
+			# Far from any terrain, the next samples cannot fail, so skip ahead by the
+			# spare clearance instead of checking every few pixels.
+			step = MAX_MOVEMENT_STEP
+			# Only when no blocked cell is within reach, so the diagonal-corner rule
+			# cannot apply either.
+			if can_leap and clearance_at(current_cell) >= CLEARANCE_CAP:
+				var spare := (
+					clearance_at(current_cell)
+					- position.distance_to(cell_to_screen(current_cell))
+					- physical_radius
+				)
+				if spare > MAX_MOVEMENT_STEP * 2.0:
+					step = spare * 0.5
+					previous_cell = current_cell
+					has_left_start_cell = true
+					continue
 			if current_cell == previous_cell:
 				if not is_walkable(current_cell) and not (
 					not has_left_start_cell
@@ -424,14 +603,14 @@ func waypoints_are_traversable(
 	return true
 
 func cell_to_screen(cell: Vector2i) -> Vector2:
-	var view_size: Vector2 = view_size_provider.call()
+	var view_size := cached_view_size
 	var relative := cell - map_origin
 	var iso_x := float(relative.x - relative.y) - float(map_width - map_height) * 0.5
 	var iso_y := float(relative.x + relative.y) - float(map_width + map_height - 2) * 0.5
 	return Vector2(view_size.x * 0.5 + iso_x * TILE_WIDTH * 0.5, 360.0 + iso_y * TILE_HEIGHT * 0.5)
 
 func screen_to_cell(point: Vector2) -> Vector2i:
-	var view_size: Vector2 = view_size_provider.call()
+	var view_size := cached_view_size
 	var iso_x := (point.x - view_size.x * 0.5) / (TILE_WIDTH * 0.5) + float(map_width - map_height) * 0.5
 	var iso_y := (point.y - 360.0) / (TILE_HEIGHT * 0.5) + float(map_width + map_height - 2) * 0.5
 	return map_origin + Vector2i(roundi((iso_x + iso_y) * 0.5), roundi((iso_y - iso_x) * 0.5))

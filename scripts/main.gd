@@ -34,10 +34,12 @@ const SPAWN_RETRY_SECONDS := 0.5
 const VISION_RADIUS := 4
 const NO_CELL := NavigationGrid.NO_CELL
 const DIG_APPROACH_DIRECTIONS := [Vector2i.LEFT, Vector2i.RIGHT, Vector2i.UP, Vector2i.DOWN]
+const DIG_FACE_OFFSET := 12.0
 const ELEMENT_CATALOG: LevelElementCatalog = preload("res://resources/level_element_catalog.tres")
 const COMBAT_EFFECT_SCENE: PackedScene = preload("res://scenes/creatures/combat_effect.tscn")
 var grid := NavigationGrid.new()
 var navigator := CreatureNavigator.new(grid)
+var brain := CreatureBrain.new()
 var cells: Dictionary = {}
 var resource_cells: Dictionary = {}
 var gate_objects: Dictionary = {}
@@ -48,6 +50,8 @@ var goblin_definition: CreatureDefinition
 var halfling_definition: CreatureDefinition
 var creature_tokens: Array[CreatureToken] = []
 var visible_cells: Dictionary = {}
+# Set when a creature changes cell; vision is recomputed once per frame.
+var vision_dirty := false
 var explored_cells: Dictionary = {}
 var remembered_cells: Dictionary = {}
 var dig_orders: Array[Vector2i] = []
@@ -61,8 +65,16 @@ var halfling_spawned := false
 var halfling_timer_started := false
 var active_dig_cell := NO_CELL
 var dig_progress := 0.0
+var dig_assignment_pending := false
+var dig_candidate_retry := false
+var dig_assignment_failed := false
+var pending_dig_candidates: Array[Dictionary] = []
+var best_dig_cell := NO_CELL
+var best_dig_route: Array[Vector2] = []
+var best_dig_distance := INF
 var move_into_dug_cell := false
 var manual_move_active := false
+var manual_route_pending := false
 var selected_creature: CreatureToken
 var tracked_creature: CreatureToken
 var paused := false
@@ -73,7 +85,6 @@ var is_middle_panning := false
 var left_press_pending := false
 var left_press_was_dragged := false
 var left_press_can_pan := false
-var left_press_is_double_click := false
 var left_press_start_position := Vector2.ZERO
 var speed_options: Array[float] = [1.0, 2.0, 3.0]
 var glow_crystals := 0
@@ -91,6 +102,9 @@ func _ready() -> void:
 		return _is_walkable_type(str(cells.get(cell, "rock")))
 	grid.object_blocks_movement = _object_blocks_movement
 	navigator.creatures_source = _all_live_creatures
+	brain.grid = grid
+	brain.navigator = navigator
+	brain.detect_enemies = _detect_enemies
 	navigator.is_idle = _is_idle
 	navigator.route_abandoned.connect(_on_route_abandoned)
 	navigator.make_way_requested.connect(_on_make_way_requested)
@@ -153,8 +167,13 @@ func _process(delta: float) -> void:
 		queue_redraw()
 		return
 
+	navigator.rebuild_creature_index()
 	_process_mole(delta)
 	_process_combat_creatures(delta)
+	navigator.process_replans()
+	if vision_dirty:
+		vision_dirty = false
+		_update_vision()
 
 	_update_camera_tracking(delta)
 	_sync_creature_layer()
@@ -164,6 +183,7 @@ func _process(delta: float) -> void:
 func _process_mole(delta: float) -> void:
 	if not mole_present or mole_token.is_dead:
 		mole_token.is_moving = false
+		mole_token.set_dig_animation(false, Vector2.DOWN, 0.0)
 		return
 	navigator.advance_along_waypoints(
 		mole_token,
@@ -175,8 +195,17 @@ func _process_mole(delta: float) -> void:
 	var cell_under_mole := grid.screen_to_cell(mole_token.global_position)
 	if grid.inside_map(cell_under_mole) and grid.is_walkable(cell_under_mole) and cell_under_mole != mole_token.cell:
 		mole_token.cell = cell_under_mole
-		_update_vision()
+		vision_dirty = true
 
+	var digging_at_face := active_dig_cell != NO_CELL and mole_token.waypoints.is_empty()
+	var direction_to_rock := (
+		grid.cell_to_screen(active_dig_cell) - mole_token.global_position
+		if active_dig_cell != NO_CELL
+		else Vector2.DOWN
+	)
+	mole_token.set_dig_animation(
+		digging_at_face, direction_to_rock, delta * speed_options[speed_index]
+	)
 	if mole_token.waypoints.is_empty():
 		if not mole_token.is_exiting_gate:
 			mole_token.gate_exit_start_cell = NO_CELL
@@ -191,13 +220,16 @@ func _process_mole(delta: float) -> void:
 		elif move_into_dug_cell:
 			move_into_dug_cell = false
 			_assign_next_dig()
-		elif manual_move_active:
+		elif manual_move_active and not manual_route_pending:
 			manual_move_active = false
 			status_text = "The Magic Mole reached the selected position."
 			if not dig_orders.is_empty():
 				_assign_next_dig()
 		elif not dig_orders.is_empty():
 			_assign_next_dig()
+	if dig_candidate_retry and dig_assignment_pending:
+		dig_candidate_retry = false
+		_request_next_dig_candidate()
 
 
 func _draw() -> void:
@@ -301,7 +333,8 @@ func _terrain_definition(tile_type: String) -> TerrainDefinition:
 
 func _set_tile_type(cell: Vector2i, tile_type: String) -> void:
 	cells[cell] = tile_type
-	grid.invalidate_caches()
+	grid.invalidate_around(cell)
+	dig_assignment_failed = false
 	var definition := _terrain_definition(tile_type)
 	if definition != null:
 		level_tiles.set_cell(cell, 0, definition.atlas_coords)
@@ -333,7 +366,7 @@ func _draw_interface(view_size: Vector2) -> void:
 	draw_string(
 		font,
 		Vector2(368, 109),
-		"Zoom %d%% | Pan: drag | Double-click to track"
+		"Zoom %d%% | Pan: drag | Escape to deselect"
 		% roundi(zoom_level * 100.0),
 		HORIZONTAL_ALIGNMENT_LEFT,
 		-1,
@@ -363,6 +396,14 @@ func _draw_button(rect: Rect2, label: String, active: bool) -> void:
 
 
 func _input(event: InputEvent) -> void:
+	if event is InputEventKey:
+		if event.pressed and not event.echo and event.keycode == KEY_ESCAPE:
+			if selected_creature != null:
+				_deselect_creature()
+				_sync_creature_layer()
+				queue_redraw()
+			get_viewport().set_input_as_handled()
+		return
 	if event is InputEventMouseMotion:
 		if left_press_pending:
 			if (
@@ -371,16 +412,12 @@ func _input(event: InputEvent) -> void:
 			):
 				left_press_was_dragged = true
 				if left_press_can_pan:
-					_stop_camera_tracking()
 					view_offset += event.position - left_press_start_position
 					_update_canvas_transform()
 			elif left_press_was_dragged and left_press_can_pan:
-				_stop_camera_tracking()
 				view_offset += event.relative
 				_update_canvas_transform()
 		elif is_middle_panning:
-			if event.relative.length_squared() > 0.0:
-				_stop_camera_tracking()
 			view_offset += event.relative
 			_update_canvas_transform()
 		return
@@ -401,18 +438,15 @@ func _input(event: InputEvent) -> void:
 		left_press_pending = true
 		left_press_was_dragged = false
 		left_press_can_pan = _can_pan_from(event.position)
-		left_press_is_double_click = event.double_click
 		left_press_start_position = event.position
 		return
 	if left_press_pending:
 		var was_dragged := left_press_was_dragged
-		var was_double_click := left_press_is_double_click
 		left_press_pending = false
 		left_press_was_dragged = false
 		left_press_can_pan = false
-		left_press_is_double_click = false
 		if not was_dragged:
-			_handle_left_click(event.position, was_double_click)
+			_handle_left_click(event.position)
 
 
 func _can_pan_from(screen_position: Vector2) -> bool:
@@ -423,7 +457,7 @@ func _can_pan_from(screen_position: Vector2) -> bool:
 	return true
 
 
-func _handle_left_click(click: Vector2, is_double_click: bool) -> void:
+func _handle_left_click(click: Vector2) -> void:
 	if Rect2(20, 88, 116, 32).has_point(click):
 		paused = not paused
 		status_text = "Time is paused." if paused else "Time is running."
@@ -443,7 +477,6 @@ func _handle_left_click(click: Vector2, is_double_click: bool) -> void:
 	if Rect2(700, 88, 96, 32).has_point(click):
 		zoom_level = DEFAULT_ZOOM
 		view_offset = Vector2.ZERO
-		_stop_camera_tracking()
 		_update_canvas_transform()
 		return
 	if not game_outcome.is_empty():
@@ -451,22 +484,11 @@ func _handle_left_click(click: Vector2, is_double_click: bool) -> void:
 	var world_click := get_viewport().canvas_transform.affine_inverse() * click
 	var clicked_creature := _creature_at_position(world_click)
 	if clicked_creature != null:
-		if is_double_click and clicked_creature.definition.faction == &"denizen":
-			selected_creature = clicked_creature
-			tracked_creature = clicked_creature
-		elif selected_creature == clicked_creature:
-			selected_creature = null
-			tracked_creature = null
+		if selected_creature == clicked_creature:
+			_deselect_creature()
 		else:
-			selected_creature = clicked_creature
-			tracked_creature = null
+			_select_creature(clicked_creature)
 		_sync_creature_layer()
-		if tracked_creature == clicked_creature:
-			status_text = "%s selected and tracked. Click open ground to move it." % _creature_label(clicked_creature)
-		elif selected_creature != null:
-			status_text = "%s selected. Click open ground to move it." % _creature_label(clicked_creature)
-		else:
-			status_text = "%s deselected." % _creature_label(clicked_creature)
 		queue_redraw()
 		return
 	if selected_creature == null:
@@ -497,6 +519,20 @@ func _handle_left_click(click: Vector2, is_double_click: bool) -> void:
 	else:
 		_move_combat_creature_to(selected_creature, cell, world_click)
 	queue_redraw()
+
+
+func _select_creature(token: CreatureToken) -> void:
+	selected_creature = token
+	tracked_creature = token if token.definition.faction == &"denizen" else null
+	status_text = "%s selected. Click open ground to move it." % _creature_label(token)
+
+
+func _deselect_creature() -> void:
+	var previous := selected_creature
+	selected_creature = null
+	tracked_creature = null
+	if previous != null:
+		status_text = "%s deselected." % _creature_label(previous)
 
 
 func _update_camera_tracking(delta: float) -> void:
@@ -534,14 +570,6 @@ func _update_camera_tracking(delta: float) -> void:
 	_update_canvas_transform()
 
 
-func _stop_camera_tracking() -> void:
-	if tracked_creature == null:
-		return
-	tracked_creature = null
-	if selected_creature != null:
-		status_text = "%s selected. Camera tracking stopped." % _creature_label(selected_creature)
-
-
 func _zoom_at(requested_zoom: float, screen_position: Vector2) -> void:
 	var next_zoom := clampf(requested_zoom, MIN_ZOOM, MAX_ZOOM)
 	if is_equal_approx(next_zoom, zoom_level):
@@ -554,6 +582,7 @@ func _zoom_at(requested_zoom: float, screen_position: Vector2) -> void:
 
 
 func _update_canvas_transform() -> void:
+	grid.refresh_view_size()
 	var center := get_viewport_rect().size * 0.5
 	var origin := center * (1.0 - zoom_level) + view_offset
 	get_viewport().canvas_transform = Transform2D(
@@ -593,14 +622,22 @@ func _move_combat_creature_to(
 	if token.global_position.distance_to(target_position) < 1.0:
 		status_text = "%s is already there." % _creature_label(token)
 		return
-	var route := navigator.plan_route(token, destination, target_position)
-	if route.is_empty():
-		status_text = "That tile is not reachable by %s." % _creature_label(token)
-		return
-	token.waypoints = route
-	token.replan_count = 0
 	token.manual_order_active = true
-	status_text = "%s is moving to the selected position." % _creature_label(token)
+	token.movement_speed = token.stats.run_speed
+	token.replan_count = 0
+	status_text = "%s is planning a route." % _creature_label(token)
+	navigator.request_route(
+		token,
+		destination,
+		target_position,
+		func(route: Array[Vector2]) -> void:
+			if route.is_empty():
+				token.manual_order_active = false
+				status_text = "That tile is not reachable by %s." % _creature_label(token)
+				return
+			token.waypoints = route
+			status_text = "%s is moving to the selected position." % _creature_label(token)
+	)
 
 
 func _available_position_in_cell(
@@ -630,15 +667,23 @@ func _position_candidates_in_cell(cell: Vector2i, preferred_position: Vector2) -
 func _toggle_dig_order(cell: Vector2i) -> void:
 	if dig_orders.has(cell):
 		dig_orders.erase(cell)
+		dig_assignment_failed = false
+		if dig_assignment_pending:
+			_cancel_dig_assignment()
 		if active_dig_cell == cell:
 			active_dig_cell = NO_CELL
 			dig_progress = 0.0
+			mole_token.set_dig_animation(false, Vector2.DOWN, 0.0)
 			mole_token.waypoints.clear()
-			_assign_next_dig()
 		status_text = "Dig order removed."
+		if active_dig_cell == NO_CELL and not manual_move_active and not move_into_dug_cell:
+			_assign_next_dig()
 		return
 
 	dig_orders.append(cell)
+	dig_assignment_failed = false
+	if dig_assignment_pending:
+		_cancel_dig_assignment()
 	status_text = "Dig order placed. The Magic Mole will work only on selected rock."
 	if active_dig_cell == NO_CELL and not manual_move_active and not move_into_dug_cell:
 		_assign_next_dig()
@@ -651,35 +696,62 @@ func _move_mole_to(cell: Vector2i, destination_position: Vector2) -> void:
 	if not target_position.is_finite():
 		status_text = "That tile has no safe position for the Magic Mole."
 		return
+	navigator.cancel_route_request(mole_token)
+	manual_route_pending = false
+	dig_assignment_pending = false
+	dig_candidate_retry = false
+	pending_dig_candidates.clear()
+	best_dig_cell = NO_CELL
+	best_dig_route.clear()
+	best_dig_distance = INF
+	dig_assignment_failed = false
 	dig_orders.clear()
 	active_dig_cell = NO_CELL
 	dig_progress = 0.0
+	mole_token.set_dig_animation(false, Vector2.DOWN, 0.0)
 	move_into_dug_cell = false
 	if mole_token.global_position.distance_to(target_position) < 1.0:
 		manual_move_active = false
 		mole_token.waypoints.clear()
 		status_text = "The Magic Mole is already there."
 		return
-	var route := navigator.plan_route(mole_token, cell, target_position)
-	if route.is_empty():
-		manual_move_active = false
-		mole_token.waypoints.clear()
-		status_text = "No safe path is available to that tile."
-		return
-	mole_token.waypoints = route
+	mole_token.waypoints.clear()
 	mole_token.replan_count = 0
 	mole_token.is_exiting_gate = false
 	manual_move_active = true
-	status_text = "The Magic Mole is moving."
+	manual_route_pending = true
+	status_text = "The Magic Mole is planning a route."
+	navigator.request_route(
+		mole_token,
+		cell,
+		target_position,
+		func(route: Array[Vector2]) -> void:
+			if not manual_route_pending:
+				return
+			manual_route_pending = false
+			if route.is_empty():
+				manual_move_active = false
+				mole_token.waypoints.clear()
+				status_text = "No safe path is available to that tile."
+				return
+			mole_token.waypoints = route
+			status_text = "The Magic Mole is moving."
+	)
 
 
 func _assign_next_dig() -> void:
-	if active_dig_cell != NO_CELL or dig_orders.is_empty() or manual_move_active or move_into_dug_cell:
+	if (
+		active_dig_cell != NO_CELL
+		or dig_orders.is_empty()
+		or manual_move_active
+		or manual_route_pending
+		or move_into_dug_cell
+		or dig_assignment_pending
+		or dig_assignment_failed
+	):
 		return
 
-	var best_cell := NO_CELL
-	var best_waypoints: Array[Vector2] = []
-	var best_length := 1_000_000
+	pending_dig_candidates.clear()
 	for rock_cell in dig_orders:
 		if cells.get(rock_cell, "rock") != "rock":
 			continue
@@ -687,24 +759,110 @@ func _assign_next_dig() -> void:
 			var approach: Vector2i = rock_cell + offset
 			if not grid.is_walkable(approach):
 				continue
-			var waypoints: Array[Vector2] = []
-			if approach != grid.screen_to_cell(mole_token.global_position):
-				waypoints = navigator.plan_route(mole_token, approach, grid.cell_to_screen(approach))
-				if waypoints.is_empty():
-					continue
-			if waypoints.size() < best_length:
-				best_cell = rock_cell
-				best_waypoints = waypoints
-				best_length = waypoints.size()
+			var approach_position := _dig_approach_position(approach, rock_cell)
+			if not approach_position.is_finite():
+				continue
+			pending_dig_candidates.append(
+				{
+					"rock": rock_cell,
+					"approach": approach,
+					"position": approach_position,
+					"estimate": mole_token.global_position.distance_to(approach_position),
+				}
+			)
 
-	if best_cell == NO_CELL:
+	if pending_dig_candidates.is_empty():
 		status_text = "No selected rock is reachable from the Magic Mole."
+		dig_assignment_failed = true
 		return
 
-	active_dig_cell = best_cell
-	mole_token.waypoints = best_waypoints
+	pending_dig_candidates.sort_custom(
+		func(a: Dictionary, b: Dictionary) -> bool: return a["estimate"] < b["estimate"]
+	)
+	best_dig_cell = NO_CELL
+	best_dig_route.clear()
+	best_dig_distance = INF
+	dig_assignment_pending = true
+	dig_candidate_retry = true
+	status_text = "The Magic Mole is planning a route to selected rock."
+
+
+func _cancel_dig_assignment() -> void:
+	navigator.cancel_route_request(mole_token)
+	dig_assignment_pending = false
+	dig_candidate_retry = false
+	pending_dig_candidates.clear()
+	best_dig_cell = NO_CELL
+	best_dig_route.clear()
+	best_dig_distance = INF
+
+
+func _request_next_dig_candidate() -> void:
+	if not dig_assignment_pending:
+		return
+	while not pending_dig_candidates.is_empty():
+		var candidate: Dictionary = pending_dig_candidates.pop_front()
+		var requested_rock_cell: Vector2i = candidate["rock"]
+		if not dig_orders.has(requested_rock_cell) or cells.get(requested_rock_cell, "rock") != "rock":
+			continue
+		navigator.request_route(
+			mole_token,
+			candidate["approach"],
+			candidate["position"],
+			func(route: Array[Vector2]) -> void:
+				if not dig_assignment_pending:
+					return
+				if not route.is_empty():
+					var route_distance: float = _route_length(mole_token.global_position, route)
+					if route_distance < best_dig_distance:
+						best_dig_distance = route_distance
+						best_dig_cell = requested_rock_cell
+						best_dig_route = route
+				if pending_dig_candidates.is_empty():
+					_finish_dig_assignment()
+				else:
+					dig_candidate_retry = true
+		)
+		return
+	_finish_dig_assignment()
+
+
+func _finish_dig_assignment() -> void:
+	dig_assignment_pending = false
+	dig_candidate_retry = false
+	pending_dig_candidates.clear()
+	if best_dig_cell == NO_CELL or best_dig_route.is_empty():
+		dig_assignment_failed = true
+		status_text = "No selected rock is reachable from the Magic Mole."
+		return
+	active_dig_cell = best_dig_cell
+	mole_token.waypoints = best_dig_route
 	dig_progress = 0.0
+	dig_assignment_failed = false
 	status_text = "The Magic Mole is heading to the selected rock."
+
+
+func _route_length(start: Vector2, waypoints: Array[Vector2]) -> float:
+	var distance := 0.0
+	var previous := start
+	for waypoint in waypoints:
+		distance += previous.distance_to(waypoint)
+		previous = waypoint
+	return distance
+
+
+func _dig_approach_position(approach: Vector2i, rock_cell: Vector2i) -> Vector2:
+	var approach_center := grid.cell_to_screen(approach)
+	var toward_rock := (grid.cell_to_screen(rock_cell) - approach_center).normalized()
+	for distance: float in [DIG_FACE_OFFSET, 10.0, 8.0, 6.0, 4.0, 2.0, 0.0]:
+		var candidate: Vector2 = approach_center + toward_rock * distance
+		if (
+			grid.screen_to_cell(candidate) == approach
+			and navigator.has_room_for_creature(mole_token, candidate)
+			and grid.has_terrain_clearance(candidate, mole_token.physical_radius_pixels)
+		):
+			return candidate
+	return Vector2.INF
 
 
 func _complete_dig() -> void:
@@ -712,6 +870,7 @@ func _complete_dig() -> void:
 	if dug_cell == NO_CELL or not dig_orders.has(dug_cell):
 		active_dig_cell = NO_CELL
 		dig_progress = 0.0
+		mole_token.set_dig_animation(false, Vector2.DOWN, 0.0)
 		return
 
 	_set_tile_type(dug_cell, "open")
@@ -823,6 +982,7 @@ func _try_spawn_creature_from_gate(definition: CreatureDefinition) -> bool:
 	token.gate_exit_start_cell = gate_cell
 	token.set_state(token.global_position, visible_cells.has(exit_cell), false)
 	creature_tokens.append(token)
+	navigator.update_creature_bucket(token)
 	_update_vision()
 	var label := "Goblin" if definition.id == &"goblin" else "Halfling"
 	status_text = "The %s is emerging from the %s Gate." % [label, "Denizen" if definition.faction == &"denizen" else "Adventurer"]
@@ -847,68 +1007,98 @@ func _process_combat_creatures(delta: float) -> void:
 			if not token.waypoints.is_empty():
 				_advance_creature(token, time_step)
 			continue
-		var target := _nearest_enemy(token)
-		if target == null:
-			token.waypoints.clear()
-			token.combat_target_id = 0
-			token.combat_target_cell = NO_CELL
-			continue
-		var attack := token.definition.attack
-		if attack != null and _is_within_attack_range(token, target):
-			token.combat_target_id = target.get_instance_id()
-			token.combat_target_cell = target.cell
-			token.waypoints.clear()
-			if token.attack_cooldown_remaining <= 0.0:
-				_perform_attack(token, target)
-			continue
-		var target_id := target.get_instance_id()
-		if (
-			token.combat_target_id != target_id
-			or token.combat_target_cell != target.cell
-			or token.waypoints.is_empty()
-		):
-			token.combat_target_id = target_id
-			token.combat_target_cell = target.cell
-			var destination := _approach_cell(token, target)
-			token.waypoints.clear()
-			if destination == NO_CELL:
-				pass
-			elif destination == token.cell:
-				var approach_position := _combat_approach_position(token, target, destination)
-				if (
-					approach_position.is_finite()
-					and token.global_position.distance_to(approach_position) > 1.0
-				):
-					token.waypoints = [approach_position]
-			else:
-				var target_position := _available_position_in_cell(
-					token, destination, grid.cell_to_screen(destination)
-				)
-				if target_position.is_finite():
-					token.waypoints = navigator.plan_route(token, destination, target_position)
+		var decision := brain.decide(token, time_step)
+		match decision.action:
+			CreatureBrain.Action.ATTACK:
+				_begin_behaviour(token, decision.action)
+				token.combat_target_id = decision.target.get_instance_id()
+				token.combat_target_cell = decision.target.cell
+				token.waypoints.clear()
+				navigator.cancel_route_request(token)
+				if token.attack_cooldown_remaining <= 0.0:
+					_perform_attack(token, decision.target)
+			CreatureBrain.Action.CHASE:
+				_begin_behaviour(token, decision.action)
+				_chase_target(token, decision.target)
+			CreatureBrain.Action.FLEE:
+				_begin_behaviour(token, decision.action)
+				if decision.destination != NO_CELL:
+					_start_route_to_cell(token, decision.destination, token.stats.run_speed)
+			CreatureBrain.Action.IDLE:
+				# A chase or flight ends when nothing is left to chase or flee from.
+				if token.behaviour_action in [CreatureBrain.Action.CHASE, CreatureBrain.Action.FLEE, CreatureBrain.Action.ATTACK]:
+					token.waypoints.clear()
+					navigator.cancel_route_request(token)
+					token.combat_target_id = 0
+					token.combat_target_cell = NO_CELL
+				_begin_behaviour(token, decision.action)
+				if decision.destination != NO_CELL:
+					_start_route_to_cell(token, decision.destination, token.stats.walk_speed)
 		if not token.waypoints.is_empty():
 			_advance_creature(token, time_step)
 
 
+func _begin_behaviour(token: CreatureToken, action: int) -> void:
+	token.behaviour_action = action
+
+
+func _start_route_to_cell(token: CreatureToken, destination: Vector2i, speed: float) -> void:
+	var target_position := _available_position_in_cell(
+		token, destination, grid.cell_to_screen(destination)
+	)
+	if not target_position.is_finite():
+		return
+	token.waypoints.clear()
+	token.movement_speed = speed
+	navigator.request_route(
+		token,
+		destination,
+		target_position,
+		func(route: Array[Vector2]) -> void: token.waypoints = route
+	)
+
+
+func _chase_target(token: CreatureToken, target: CreatureToken) -> void:
+	token.movement_speed = token.stats.run_speed
+	var target_id := target.get_instance_id()
+	if (
+		token.combat_target_id == target_id
+		and token.combat_target_cell == target.cell
+		and (not token.waypoints.is_empty() or navigator.has_route_request(token))
+	):
+		return
+	token.combat_target_id = target_id
+	token.combat_target_cell = target.cell
+	var destination := _approach_cell(token, target)
+	token.waypoints.clear()
+	navigator.cancel_route_request(token)
+	if destination == NO_CELL:
+		return
+	if destination == token.cell:
+		var approach_position := _combat_approach_position(token, target, destination)
+		if approach_position.is_finite() and token.global_position.distance_to(approach_position) > 1.0:
+			token.waypoints = [approach_position]
+		return
+	_start_route_to_cell(token, destination, token.stats.run_speed)
+
+
 func _advance_creature(token: CreatureToken, delta: float) -> void:
-	navigator.advance_along_waypoints(token, token.waypoints, delta, token.stats.run_speed)
+	navigator.advance_along_waypoints(token, token.waypoints, delta, token.movement_speed)
 	var new_cell := grid.screen_to_cell(token.global_position)
 	if new_cell != token.cell and grid.is_walkable(new_cell):
 		token.cell = new_cell
-		_update_vision()
+		vision_dirty = true
 	if token.manual_order_active and token.waypoints.is_empty():
 		token.manual_order_active = false
 		if token == selected_creature:
 			status_text = "%s reached the selected position." % _creature_label(token)
 
 
-func _nearest_enemy(token: CreatureToken) -> CreatureToken:
-	var nearest: CreatureToken
-	var nearest_distance := INF
-	var nearest_mole: CreatureToken
-	var nearest_melee_enemy: CreatureToken
-	var nearest_melee_distance := INF
-	for candidate in _all_live_creatures():
+func _detect_enemies(token: CreatureToken) -> Array[CreatureToken]:
+	var enemies: Array[CreatureToken] = []
+	# Cells are at most one tile width apart on screen, so this bounds the vision radius.
+	var detection_reach := float(token.definition.vision_radius + 1) * grid.TILE_WIDTH
+	for candidate in navigator.creatures_near(token.global_position, detection_reach):
 		if (
 			candidate == token
 			or candidate.is_dead
@@ -917,24 +1107,9 @@ func _nearest_enemy(token: CreatureToken) -> CreatureToken:
 			or candidate.definition.faction == token.definition.faction
 		):
 			continue
-		if not _can_detect_creature(token, candidate):
-			continue
-		var distance := token.global_position.distance_squared_to(candidate.global_position)
-		if distance < nearest_distance:
-			nearest_distance = distance
-			nearest = candidate
-		if token.definition.id == &"halfling" and candidate.definition.id == &"magic_mole":
-			nearest_mole = candidate
-		if _is_within_attack_range(token, candidate) and distance < nearest_melee_distance:
-			nearest_melee_distance = distance
-			nearest_melee_enemy = candidate
-	if token.definition.id == &"halfling":
-		# It pursues the Mole, but defends itself if a Goblin reaches dagger range.
-		if nearest_melee_enemy != null:
-			return nearest_melee_enemy
-		if nearest_mole != null:
-			return nearest_mole
-	return nearest
+		if _can_detect_creature(token, candidate):
+			enemies.append(candidate)
+	return enemies
 
 
 func _can_detect_creature(observer: CreatureToken, candidate: CreatureToken) -> bool:
@@ -943,14 +1118,6 @@ func _can_detect_creature(observer: CreatureToken, candidate: CreatureToken) -> 
 	if cell_offset.length_squared() > vision_radius * vision_radius:
 		return false
 	return _has_line_of_sight(observer.cell, candidate.cell)
-
-
-func _is_within_attack_range(attacker: CreatureToken, target: CreatureToken) -> bool:
-	var attack := attacker.definition.attack
-	if attack == null:
-		return false
-	var reach := attack.range_pixels + attacker.physical_radius_pixels + target.physical_radius_pixels
-	return attacker.global_position.distance_squared_to(target.global_position) <= reach * reach
 
 
 func _all_live_creatures() -> Array[CreatureToken]:
@@ -1052,7 +1219,7 @@ func _approach_cell(token: CreatureToken, target: CreatureToken) -> Vector2i:
 		var distance := token.global_position.distance_squared_to(grid.cell_to_screen(candidate))
 		if (
 			distance < best_distance
-			and not grid.find_path(token.cell, candidate, token.physical_radius_pixels).is_empty()
+			and grid.may_be_reachable(token.cell, candidate, token.physical_radius_pixels)
 		):
 			best_distance = distance
 			best_cell = candidate
@@ -1161,14 +1328,12 @@ func _update_vision() -> void:
 
 
 func _reveal_vision_from(source: Vector2i, radius: int = VISION_RADIUS) -> void:
-	for y in range(grid.map_height):
-		for x in range(grid.map_width):
-			var target := grid.map_origin + Vector2i(x, y)
-			if cells.get(target, "void") == "void":
+	for y_offset in range(-radius, radius + 1):
+		for x_offset in range(-radius, radius + 1):
+			if x_offset * x_offset + y_offset * y_offset > radius * radius:
 				continue
-			var dx := target.x - source.x
-			var dy := target.y - source.y
-			if dx * dx + dy * dy > radius * radius:
+			var target := source + Vector2i(x_offset, y_offset)
+			if cells.get(target, "void") == "void":
 				continue
 			if not _has_line_of_sight(source, target):
 				continue
@@ -1190,7 +1355,13 @@ func _is_idle(token: CreatureToken) -> bool:
 	if not token.waypoints.is_empty() or token.is_exiting_gate or token.manual_order_active:
 		return false
 	if token == mole_token:
-		return active_dig_cell == NO_CELL and not manual_move_active and not move_into_dug_cell
+		return (
+			active_dig_cell == NO_CELL
+			and not manual_move_active
+			and not manual_route_pending
+			and not dig_assignment_pending
+			and not move_into_dug_cell
+		)
 	return true
 
 
