@@ -12,9 +12,13 @@ var combat_target_id := 0
 var combat_target_cell := Vector2i(-1, -1)
 var waypoints: Array[Vector2] = []
 var movement_direction := Vector2.ZERO
-var avoidance_sides: Dictionary = {}
+var steer_sign := 0
+var stuck_seconds := 0.0
+var stuck_anchor := Vector2.ZERO
+var replan_count := 0
 var is_moving := false
 var is_exiting_gate := false
+var gate_exit_start_cell := Vector2i(-1, -1)
 var is_dead := false
 var manual_order_active := false
 
@@ -38,9 +42,12 @@ func initialize(creature_definition: CreatureDefinition, start_cell: Vector2i, p
 	combat_target_id = 0
 	combat_target_cell = Vector2i(-1, -1)
 	movement_direction = Vector2.ZERO
-	avoidance_sides.clear()
+	steer_sign = 0
+	stuck_seconds = 0.0
+	replan_count = 0
 	is_moving = false
 	is_exiting_gate = false
+	gate_exit_start_cell = Vector2i(-1, -1)
 	is_dead = false
 
 

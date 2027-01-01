@@ -9,17 +9,27 @@ const MAX_ZOOM := 3.0
 const DEFAULT_ZOOM := 2.0
 const ZOOM_FACTOR := 1.2
 const PAN_DRAG_THRESHOLD := 6.0
-const TRACKING_MARGIN_X := 80.0
-const TRACKING_TOP := 150.0
-const TRACKING_BOTTOM_MARGIN := 70.0
+const TRACKING_DEADZONE_WIDTH_RATIO := 0.6
+const TRACKING_DEADZONE_HEIGHT_RATIO := 0.5
+const TRACKING_TOP_UI_MARGIN := 132.0
+const TRACKING_BOTTOM_UI_MARGIN := 48.0
 const MIN_TRACKING_PAN_SPEED := 900.0
 const MIN_CREATURE_CLICK_RADIUS := 14.0
 const CREATURE_CLICK_PADDING := 12.0
 const CREATURE_SEPARATION_GAP := 2.0
-const CREATURE_AVOIDANCE_MARGIN := 3.0
-const CREATURE_AVOIDANCE_HORIZON := 0.75
-const CREATURE_PRIORITY_TIE_THRESHOLD := 4.0
+const STEER_ANGLE_DEGREES := 15.0
+const STEER_ANGLE_STEPS := 6
+const STEER_CREATURE_LOOKAHEAD := 26.0
+const STEER_TERRAIN_LOOKAHEAD := 12.0
+const STEER_TIE_CROSS := 2.0
+const STUCK_CHECK_SECONDS := 0.5
+const STUCK_MIN_PROGRESS_RATIO := 0.3
+const MAX_STUCK_REPLANS := 3
+const CREATURE_PATH_PENALTY := 400.0
+const CREATURE_PATH_MARGIN := 2.0
+const FINAL_BLOCKED_ARRIVAL_DISTANCE := 24.0
 const MAX_MOVEMENT_STEP := 4.0
+const WAYPOINT_ARRIVAL_TOLERANCE := 4.0
 const CREATURE_CELL_OFFSETS: Array[Vector2] = [
 	Vector2.ZERO,
 	Vector2(14.0, 0.0), Vector2(-14.0, 0.0),
@@ -44,6 +54,41 @@ const PATH_DIRECTIONS := [
 	Vector2i.LEFT, Vector2i.RIGHT, Vector2i.UP, Vector2i.DOWN,
 	Vector2i(-1, -1), Vector2i(1, -1), Vector2i(-1, 1), Vector2i(1, 1),
 ]
+
+class PathCrowd:
+	extends RefCounted
+
+	var start_position := Vector2.ZERO
+	var positions: Array[Vector2] = []
+	var clearances: Array[float] = []
+	var penalty := 0.0
+
+	# A segment is blocked when it passes through a creature's personal space
+	# while moving closer to it.
+	func blocks_segment(from_position: Vector2, to_position: Vector2) -> bool:
+		var segment := to_position - from_position
+		var length_squared := segment.length_squared()
+		for index in range(positions.size()):
+			var creature_position := positions[index]
+			var fraction := 0.0
+			if length_squared > 0.001:
+				fraction = clampf(
+					(creature_position - from_position).dot(segment) / length_squared, 0.0, 1.0
+				)
+			var closest := (from_position + segment * fraction).distance_to(creature_position)
+			if closest >= clearances[index]:
+				continue
+			var outward := from_position - creature_position
+			var is_leaving := (
+				outward.length_squared() > 0.001
+				and length_squared > 0.001
+				and segment.normalized().dot(outward.normalized()) > 0.3
+				and closest >= outward.length() - 0.5
+			)
+			if not is_leaving:
+				return true
+		return false
+
 
 var cells: Dictionary = {}
 var resource_cells: Dictionary = {}
@@ -181,8 +226,11 @@ func _process_mole(delta: float) -> void:
 		_update_vision()
 
 	if mole_token.waypoints.is_empty():
+		if not mole_token.is_exiting_gate:
+			mole_token.gate_exit_start_cell = NO_CELL
 		if mole_token.is_exiting_gate:
 			mole_token.is_exiting_gate = false
+			mole_token.gate_exit_start_cell = NO_CELL
 			status_text = "The Magic Mole has moved clear of the Denizen Gate. Click it to select it."
 		elif active_dig_cell != NO_CELL:
 			dig_progress += delta * speed_options[speed_index]
@@ -512,12 +560,17 @@ func _update_camera_tracking(delta: float) -> void:
 		tracked_creature = null
 		return
 	var view_size := get_viewport_rect().size
+	var center := view_size * 0.5
+	var half_deadzone_width := view_size.x * TRACKING_DEADZONE_WIDTH_RATIO * 0.5
+	var half_deadzone_height := view_size.y * TRACKING_DEADZONE_HEIGHT_RATIO * 0.5
+	var safe_top := minf(maxf(center.y - half_deadzone_height, TRACKING_TOP_UI_MARGIN), center.y)
+	var safe_bottom := maxf(
+		minf(center.y + half_deadzone_height, view_size.y - TRACKING_BOTTOM_UI_MARGIN),
+		center.y
+	)
 	var safe_rect := Rect2(
-		Vector2(TRACKING_MARGIN_X, TRACKING_TOP),
-		Vector2(
-			view_size.x - TRACKING_MARGIN_X * 2.0,
-			view_size.y - TRACKING_TOP - TRACKING_BOTTOM_MARGIN
-		)
+		Vector2(center.x - half_deadzone_width, safe_top),
+		Vector2(half_deadzone_width * 2.0, safe_bottom - safe_top)
 	)
 	var screen_position := get_viewport().canvas_transform * tracked_creature.global_position
 	var desired_position := Vector2(
@@ -588,18 +641,18 @@ func _move_combat_creature_to(
 	token: CreatureToken, destination: Vector2i, destination_position: Vector2
 ) -> void:
 	var target_position := _available_position_in_cell(token, destination, destination_position)
+	if not target_position.is_finite():
+		status_text = "That tile has no safe position for %s." % _creature_label(token)
+		return
 	if token.global_position.distance_to(target_position) < 1.0:
 		status_text = "%s is already there." % _creature_label(token)
 		return
-	if token.cell == destination:
-		token.waypoints = [target_position]
-	else:
-		var route := _find_path(token.cell, destination)
-		if route.is_empty():
-			status_text = "That tile is not reachable by %s." % _creature_label(token)
-			return
-		token.waypoints = _smooth_route_from(token.global_position, route)
-		token.waypoints[-1] = target_position
+	var route := _plan_route(token, destination, target_position)
+	if route.is_empty():
+		status_text = "That tile is not reachable by %s." % _creature_label(token)
+		return
+	token.waypoints = route
+	token.replan_count = 0
 	token.manual_order_active = true
 	status_text = "%s is moving to the selected position." % _creature_label(token)
 
@@ -610,9 +663,12 @@ func _available_position_in_cell(
 	for candidate in _position_candidates_in_cell(cell, preferred_position):
 		if _screen_to_cell(candidate) != cell:
 			continue
-		if _has_room_for_creature(token, cell, candidate):
+		if (
+			_has_room_for_creature(token, candidate)
+			and _has_terrain_clearance(candidate, token.physical_radius_pixels)
+		):
 			return candidate
-	return preferred_position
+	return Vector2.INF
 
 
 func _position_candidates_in_cell(cell: Vector2i, preferred_position: Vector2) -> Array[Vector2]:
@@ -625,27 +681,17 @@ func _position_candidates_in_cell(cell: Vector2i, preferred_position: Vector2) -
 	return candidates
 
 
-func _has_room_for_creature(token: CreatureToken, cell: Vector2i, candidate: Vector2) -> bool:
+func _has_room_for_creature(token: CreatureToken, candidate: Vector2) -> bool:
 	for other in _all_live_creatures():
 		if other == token or not other.visible:
-			continue
-		var positions: Array[Vector2] = []
-		if other.cell == cell or _screen_to_cell(other.global_position) == cell:
-			positions.append(other.global_position)
-		if not other.waypoints.is_empty():
-			var other_destination: Vector2 = other.waypoints[-1]
-			if _screen_to_cell(other_destination) == cell:
-				positions.append(other_destination)
-		if positions.is_empty():
 			continue
 		var minimum_distance := (
 			token.physical_radius_pixels
 			+ other.physical_radius_pixels
 			+ CREATURE_SEPARATION_GAP
 		)
-		for other_position in positions:
-			if candidate.distance_to(other_position) < minimum_distance:
-				return false
+		if candidate.distance_to(other.global_position) < minimum_distance:
+			return false
 	return true
 
 
@@ -669,85 +715,30 @@ func _toggle_dig_order(cell: Vector2i) -> void:
 func _move_mole_to(cell: Vector2i, destination_position: Vector2) -> void:
 	if not _is_walkable(cell):
 		return
+	var target_position := _available_position_in_cell(mole_token, cell, destination_position)
+	if not target_position.is_finite():
+		status_text = "That tile has no safe position for the Magic Mole."
+		return
 	dig_orders.clear()
 	active_dig_cell = NO_CELL
 	dig_progress = 0.0
 	move_into_dug_cell = false
-	var target_position := _available_position_in_cell(mole_token, cell, destination_position)
 	if mole_token.global_position.distance_to(target_position) < 1.0:
 		manual_move_active = false
 		mole_token.waypoints.clear()
 		status_text = "The Magic Mole is already there."
 		return
-	if cell == mole_token.cell:
-		mole_token.waypoints = [target_position]
-	else:
-		mole_token.waypoints = _plan_mole_waypoints(
-			mole_token.cell, cell, mole_token.global_position
-		)
-		if mole_token.waypoints.is_empty():
-			mole_token.waypoints.clear()
-			status_text = "No safe path is available to that tile."
-			return
-		mole_token.waypoints[-1] = target_position
-	mole_token.is_exiting_gate = false
-	manual_move_active = not mole_token.waypoints.is_empty()
-	status_text = "The Magic Mole is moving."
-
-
-func _plan_mole_waypoints(
-	start_cell: Vector2i, destination_cell: Vector2i, start_position: Vector2
-) -> Array[Vector2]:
-	if start_cell == destination_cell:
-		return []
-	var route := _find_path(start_cell, destination_cell)
+	var route := _plan_route(mole_token, cell, target_position)
 	if route.is_empty():
-		return []
-
-	var blocked_cell := NO_CELL
-	for other in _all_live_creatures():
-		if other == mole_token or not other.visible or other.is_moving:
-			continue
-		var other_cell := _screen_to_cell(other.global_position)
-		if other_cell == destination_cell:
-			continue
-		var clearance := (
-			mole_token.physical_radius_pixels
-			+ other.physical_radius_pixels
-			+ CREATURE_SEPARATION_GAP
-		)
-		if not _route_passes_near_creature(
-			start_position, route, other.global_position, clearance
-		):
-			continue
-		blocked_cell = other_cell
-		route = _find_path(start_cell, destination_cell, blocked_cell)
-		if route.is_empty():
-			return []
-		break
-
-	return _smooth_route_from(start_position, route, blocked_cell)
-
-
-func _route_passes_near_creature(
-	start_position: Vector2, route: Array[Vector2i], creature_position: Vector2, clearance: float
-) -> bool:
-	var previous_position := start_position
-	for cell in route:
-		var next_position := _cell_to_screen(cell)
-		var segment := next_position - previous_position
-		var closest_t := 0.0
-		if segment.length_squared() > 0.001:
-			closest_t = clampf(
-				(creature_position - previous_position).dot(segment) / segment.length_squared(),
-				0.0,
-				1.0
-			)
-		var closest_position := previous_position + segment * closest_t
-		if closest_position.distance_to(creature_position) <= clearance:
-			return true
-		previous_position = next_position
-	return false
+		manual_move_active = false
+		mole_token.waypoints.clear()
+		status_text = "No safe path is available to that tile."
+		return
+	mole_token.waypoints = route
+	mole_token.replan_count = 0
+	mole_token.is_exiting_gate = false
+	manual_move_active = true
+	status_text = "The Magic Mole is moving."
 
 
 func _assign_next_dig() -> void:
@@ -764,14 +755,15 @@ func _assign_next_dig() -> void:
 			var approach: Vector2i = rock_cell + offset
 			if not _is_walkable(approach):
 				continue
-			var waypoints := _plan_mole_waypoints(
-				mole_token.cell, approach, mole_token.global_position
-			)
-			if (waypoints.is_empty() and approach == mole_token.cell) or not waypoints.is_empty():
-				if waypoints.size() < best_length:
-					best_cell = rock_cell
-					best_waypoints = waypoints
-					best_length = waypoints.size()
+			var waypoints: Array[Vector2] = []
+			if approach != _screen_to_cell(mole_token.global_position):
+				waypoints = _plan_route(mole_token, approach, _cell_to_screen(approach))
+				if waypoints.is_empty():
+					continue
+			if waypoints.size() < best_length:
+				best_cell = rock_cell
+				best_waypoints = waypoints
+				best_length = waypoints.size()
 
 	if best_cell == NO_CELL:
 		status_text = "No selected rock is reachable from the Magic Mole."
@@ -808,9 +800,9 @@ func _complete_dig() -> void:
 
 func _try_spawn_mole_from_gate() -> void:
 	var gate_cell := mole_token.cell
-	var exit_positions: Array[Vector2] = []
+	var exit_route: Array[Vector2] = []
 	var exit_cell := _find_adjacent_open_cell(
-		gate_cell, mole_token, NO_CELL, exit_positions
+		gate_cell, mole_token, NO_CELL, exit_route
 	)
 	if exit_cell == NO_CELL:
 		mole_arrival_remaining = SPAWN_RETRY_SECONDS
@@ -820,8 +812,9 @@ func _try_spawn_mole_from_gate() -> void:
 	mole_present = true
 	mole_spawned = true
 	mole_token.is_exiting_gate = true
+	mole_token.gate_exit_start_cell = gate_cell
 	mole_token.global_position = _cell_to_screen(gate_cell)
-	mole_token.waypoints = [exit_positions[0]]
+	mole_token.waypoints = exit_route
 	_update_vision()
 	status_text = "The Magic Mole is emerging from the Denizen Gate."
 
@@ -871,10 +864,10 @@ func _try_spawn_creature_from_gate(definition: CreatureDefinition) -> bool:
 		and not mole_token.is_dead
 		and definition.faction == mole_token.definition.faction
 	):
-		preferred_exit_cell = mole_token.cell
-	var exit_positions: Array[Vector2] = []
+		preferred_exit_cell = _screen_to_cell(mole_token.global_position)
+	var exit_route: Array[Vector2] = []
 	var exit_cell := _find_adjacent_open_cell(
-		gate_cell, token, preferred_exit_cell, exit_positions
+		gate_cell, token, preferred_exit_cell, exit_route
 	)
 	if exit_cell == NO_CELL:
 		token.free()
@@ -893,8 +886,9 @@ func _try_spawn_creature_from_gate(definition: CreatureDefinition) -> bool:
 	$Level/Creatures.add_child(token)
 	token.cell = gate_cell
 	token.global_position = _cell_to_screen(gate_cell)
-	token.waypoints = [exit_positions[0]]
+	token.waypoints = exit_route
 	token.is_exiting_gate = true
+	token.gate_exit_start_cell = gate_cell
 	token.set_state(token.global_position, visible_cells.has(exit_cell), false)
 	creature_tokens.append(token)
 	_update_vision()
@@ -915,6 +909,7 @@ func _process_combat_creatures(delta: float) -> void:
 				_advance_creature(token, time_step)
 			if token.waypoints.is_empty():
 				token.is_exiting_gate = false
+				token.gate_exit_start_cell = NO_CELL
 			continue
 		if token.manual_order_active:
 			if not token.waypoints.is_empty():
@@ -943,23 +938,22 @@ func _process_combat_creatures(delta: float) -> void:
 			token.combat_target_id = target_id
 			token.combat_target_cell = target.cell
 			var destination := _approach_cell(token, target)
-			if destination != NO_CELL:
-				var route := _find_path(token.cell, destination)
-				if route.is_empty() and destination != token.cell:
-					token.waypoints.clear()
-				elif destination == token.cell:
-					var approach_position := _combat_approach_position(token, target, destination)
-					if token.global_position.distance_to(approach_position) > 1.0:
-						token.waypoints = [approach_position]
-					else:
-						token.waypoints.clear()
-				else:
-					token.waypoints = _smooth_route_from(token.global_position, route)
-					token.waypoints[-1] = _available_position_in_cell(
-						token, destination, _cell_to_screen(destination)
-					)
+			token.waypoints.clear()
+			if destination == NO_CELL:
+				pass
+			elif destination == token.cell:
+				var approach_position := _combat_approach_position(token, target, destination)
+				if (
+					approach_position.is_finite()
+					and token.global_position.distance_to(approach_position) > 1.0
+				):
+					token.waypoints = [approach_position]
 			else:
-				token.waypoints.clear()
+				var target_position := _available_position_in_cell(
+					token, destination, _cell_to_screen(destination)
+				)
+				if target_position.is_finite():
+					token.waypoints = _plan_route(token, destination, target_position)
 		if not token.waypoints.is_empty():
 			_advance_creature(token, time_step)
 
@@ -981,284 +975,115 @@ func _advance_along_waypoints(
 ) -> void:
 	token.is_moving = false
 	var remaining_distance := movement_speed * time_step
-	var attempted_stationary_repath := false
 	while remaining_distance > 0.0 and not waypoints.is_empty():
-		var destination := waypoints[0]
-		var to_destination := destination - token.global_position
-		var distance := to_destination.length()
-		if distance < 0.01:
-			token.global_position = destination
+		var offset := waypoints[0] - token.global_position
+		var distance := offset.length()
+		var is_final := waypoints.size() == 1
+		if distance < 0.01 or (not is_final and distance <= WAYPOINT_ARRIVAL_TOLERANCE * 0.5):
 			waypoints.pop_front()
 			continue
-
 		var step_distance := minf(remaining_distance, minf(distance, MAX_MOVEMENT_STEP))
-		if distance <= step_distance and _can_advance_to(token, destination):
-			token.global_position = destination
-			token.is_moving = true
-			remaining_distance -= distance
-			waypoints.pop_front()
-			continue
-
-		var desired_direction := to_destination / distance
-		var desired_position := token.global_position + desired_direction * step_distance
-		if not attempted_stationary_repath and not _can_advance_to(token, desired_position):
-			attempted_stationary_repath = true
-			if _repath_around_stationary_creature(token, waypoints):
-				continue
-
-		var direction := Vector2.ZERO
-		var avoidance_directions := _movement_avoidance_directions(
-			token, desired_direction, movement_speed
-		)
-		var can_yield_backward := (
-			avoidance_directions.size() > 1
-			and avoidance_directions[-1].dot(-desired_direction) > 0.99
-		)
-		for candidate_index in range(avoidance_directions.size()):
-			if can_yield_backward and candidate_index == avoidance_directions.size() - 1:
-				continue
-			var candidate_direction := avoidance_directions[candidate_index]
-			var candidate_position := token.global_position + candidate_direction * step_distance
-			if not _can_traverse_position(token, candidate_position):
-				continue
-			if _can_advance_to(token, candidate_position):
-				direction = candidate_direction
-				break
+		var direction := _steer_direction(token, offset / distance, step_distance)
 		if direction.is_zero_approx():
-			if can_yield_backward:
-				var reverse_direction := -desired_direction
-				if _can_advance_to(
-					token, token.global_position + reverse_direction * step_distance
-				):
-					direction = reverse_direction
-				else:
-					break
-			if direction.is_zero_approx():
-				break
-
+			if is_final and distance <= FINAL_BLOCKED_ARRIVAL_DISTANCE:
+				waypoints.clear()
+			break
 		token.movement_direction = direction
 		token.global_position += direction * step_distance
 		token.is_moving = true
 		remaining_distance -= step_distance
-		if token.global_position.distance_to(destination) < 0.01:
-			token.global_position = destination
-			waypoints.pop_front()
+		_release_gate_exit(token)
+	if waypoints.is_empty():
+		token.replan_count = 0
+	_update_stuck_state(token, movement_speed, time_step)
 
 
-func _movement_avoidance_directions(
-	token: CreatureToken, desired_direction: Vector2, movement_speed: float
-) -> Array[Vector2]:
-	var best_other: CreatureToken
-	var best_side := Vector2.ZERO
-	var best_urgency := 0.0
-	var best_should_back_up := false
-	var own_velocity := desired_direction * movement_speed
-	var own_priority := _movement_priority(token)
+func _release_gate_exit(token: CreatureToken) -> void:
+	if (
+		token.gate_exit_start_cell != NO_CELL
+		and _has_terrain_clearance(token.global_position, token.physical_radius_pixels)
+	):
+		token.gate_exit_start_cell = NO_CELL
+
+
+# Picks the direction closest to the desired heading that can be taken now and
+# keeps a short corridor ahead clear of terrain and other creatures.
+func _steer_direction(
+	token: CreatureToken, desired_direction: Vector2, step_distance: float
+) -> Vector2:
 	var combat_target: CreatureToken
-	if not token.manual_order_active:
+	if not token.manual_order_active and not token.is_exiting_gate:
 		combat_target = _nearest_enemy(token)
-
-	for other in _all_live_creatures():
-		if other == token or other == combat_target or not other.visible:
+	var blocker := _creature_blocking_corridor(token, desired_direction, combat_target)
+	var turn_sign := _steer_turn_sign(token, desired_direction, blocker)
+	for index in range(STEER_ANGLE_STEPS * 2 + 1):
+		var direction := desired_direction
+		var side := turn_sign * (1 if index % 2 == 1 else -1)
+		if index > 0:
+			var angle := deg_to_rad(STEER_ANGLE_DEGREES * ceili(index / 2.0))
+			direction = desired_direction.rotated(angle * side)
+		if not _can_step(token, direction, step_distance):
 			continue
-		var other_route_direction := _route_direction_for(other)
-		var other_is_moving := not other_route_direction.is_zero_approx()
-		var other_velocity := Vector2.ZERO
-		if other_is_moving:
-			var other_speed := (
-				other.stats.walk_speed
-				if other == mole_token
-				else other.stats.run_speed
-			)
-			other_velocity = other_route_direction * other_speed
+		if index > 0 and not _segment_has_terrain_clearance(
+			token.global_position,
+			token.global_position + direction * STEER_TERRAIN_LOOKAHEAD,
+			token.physical_radius_pixels,
+			token.gate_exit_start_cell
+		):
+			continue
+		if _creature_blocking_corridor(token, direction, combat_target) != null:
+			continue
+		if index > 0:
+			token.steer_sign = side
+		return direction
+	return Vector2.ZERO
 
-		var relative_position := other.global_position - token.global_position
-		var relative_velocity := other_velocity - own_velocity
-		var relative_speed_squared := relative_velocity.length_squared()
-		var closest_time := 0.0
-		if relative_speed_squared > 0.001:
-			closest_time = clampf(
-				-relative_position.dot(relative_velocity) / relative_speed_squared,
-				0.0,
-				CREATURE_AVOIDANCE_HORIZON
-			)
-		var closest_distance := (
-			relative_position + relative_velocity * closest_time
-		).length()
+
+func _steer_turn_sign(
+	token: CreatureToken, desired_direction: Vector2, blocker: CreatureToken
+) -> int:
+	if blocker == null:
+		return token.steer_sign if token.steer_sign != 0 else 1
+	var cross := desired_direction.cross(blocker.global_position - token.global_position)
+	if absf(cross) > STEER_TIE_CROSS:
+		return -1 if cross > 0.0 else 1
+	return token.steer_sign if token.steer_sign != 0 else 1
+
+
+func _creature_blocking_corridor(
+	token: CreatureToken, direction: Vector2, ignored: CreatureToken
+) -> CreatureToken:
+	var start := token.global_position
+	var finish := start + direction * STEER_CREATURE_LOOKAHEAD
+	var nearest: CreatureToken
+	var nearest_distance := INF
+	for other in _all_live_creatures():
+		if other == token or other == ignored or not other.visible:
+			continue
 		var minimum_distance := (
 			token.physical_radius_pixels
 			+ other.physical_radius_pixels
 			+ CREATURE_SEPARATION_GAP
 		)
-		var current_distance := relative_position.length()
-		if (
-			current_distance > minimum_distance + CREATURE_AVOIDANCE_MARGIN * 2.0
-			and relative_position.dot(relative_velocity) > 0.0
-		):
-			_clear_avoidance_side(token, other)
-		if current_distance <= minimum_distance:
-			if relative_position.dot(relative_velocity) >= 0.0:
+		var to_other := other.global_position - start
+		var distance := to_other.length()
+		if distance < minimum_distance:
+			if direction.dot(to_other) <= 0.0:
 				continue
-		elif closest_time <= 0.0 or closest_distance >= minimum_distance + CREATURE_AVOIDANCE_MARGIN:
-			continue
-
-		var other_priority := _movement_priority(other)
-		var priority_difference := own_priority - other_priority
-		var side_direction: Vector2
-		var should_back_up := false
-		if not other_is_moving:
-			side_direction = _avoidance_side_direction(token, other, desired_direction)
-			should_back_up = true
-		elif absf(priority_difference) <= CREATURE_PRIORITY_TIE_THRESHOLD:
-			var first := token
-			var second := other
-			if first.get_instance_id() > second.get_instance_id():
-				first = other
-				second = token
-			side_direction = _avoidance_side_direction(token, other, desired_direction, true)
-			should_back_up = token == second
-		elif priority_difference < 0.0:
-			side_direction = _avoidance_side_direction(token, other, desired_direction)
-			should_back_up = true
-		else:
-			continue
-
-		var clearance := clampf(
-			(minimum_distance + CREATURE_AVOIDANCE_MARGIN - closest_distance)
-			/ CREATURE_AVOIDANCE_MARGIN,
-			0.0,
-			1.0
-		)
-		var time_urgency := 1.0 - closest_time / CREATURE_AVOIDANCE_HORIZON
-		var urgency := clearance * maxf(0.35, time_urgency)
-		if urgency <= best_urgency:
-			continue
-		best_urgency = urgency
-		best_other = other
-		best_side = side_direction
-		best_should_back_up = should_back_up
-
-	if best_other == null:
-		var desired_only: Array[Vector2] = [desired_direction]
-		return desired_only
-	var lateral_weight := 1.5 * best_urgency
-	var preferred := (desired_direction + best_side * lateral_weight).normalized()
-	var alternate := (desired_direction - best_side * lateral_weight).normalized()
-	var candidates: Array[Vector2] = [preferred, alternate, best_side, -best_side, desired_direction]
-	var unique_candidates: Array[Vector2] = []
-	for candidate in candidates:
-		if not unique_candidates.has(candidate):
-			unique_candidates.append(candidate)
-	if best_should_back_up:
-		unique_candidates.append(-desired_direction)
-	return unique_candidates
-
-
-func _repath_around_stationary_creature(
-	token: CreatureToken, waypoints: Array[Vector2]
-) -> bool:
-	if waypoints.is_empty():
-		return false
-	var segment := waypoints[0] - token.global_position
-	if segment.length_squared() < 0.001:
-		return false
-	var start_cell := _screen_to_cell(token.global_position)
-	var destination_cell := _screen_to_cell(waypoints[-1])
-	var combat_target: CreatureToken
-	if not token.manual_order_active:
-		combat_target = _nearest_enemy(token)
-	for other in _all_live_creatures():
-		if (
-			other == token
-			or other == combat_target
-			or not other.visible
-			or other.is_moving
+		elif _distance_squared_to_segment(other.global_position, start, finish) >= (
+			minimum_distance * minimum_distance
 		):
 			continue
-		var other_position := other.global_position
-		var closest_t := clampf(
-			(other_position - token.global_position).dot(segment) / segment.length_squared(),
-			0.0,
-			1.0
-		)
-		var closest_position := token.global_position + segment * closest_t
-		var clearance := (
-			token.physical_radius_pixels
-			+ other.physical_radius_pixels
-			+ CREATURE_SEPARATION_GAP
-		)
-		if closest_position.distance_to(other_position) > clearance:
-			continue
-		var blocked_cell := _screen_to_cell(other_position)
-		var route := _find_path(start_cell, destination_cell, blocked_cell)
-		if route.is_empty():
-			continue
-		var replacement := _smooth_route_from(token.global_position, route, blocked_cell)
-		if replacement.is_empty():
-			continue
-		replacement[-1] = waypoints[-1]
-		waypoints.clear()
-		waypoints.append_array(replacement)
-		token.cell = start_cell
-		return true
-	return false
+		if distance < nearest_distance:
+			nearest_distance = distance
+			nearest = other
+	return nearest
 
 
-func _route_direction_for(token: CreatureToken) -> Vector2:
-	if token.waypoints.is_empty():
-		return Vector2.ZERO
-	return (token.waypoints[0] - token.global_position).normalized()
-
-
-func _movement_priority(token: CreatureToken) -> float:
-	return (
-		token.stats.physical_diameter_m * 10.0
-		+ token.stats.run_speed * 0.02
-		+ token.stats.aggression * 20.0
-	)
-
-
-func _avoidance_side_direction(
-	token: CreatureToken,
-	other: CreatureToken,
-	forward: Vector2,
-	use_pair_axis: bool = false
-) -> Vector2:
-	var first := token
-	var second := other
-	if first.get_instance_id() > second.get_instance_id():
-		first = other
-		second = token
-	var second_id := second.get_instance_id()
-	if not first.avoidance_sides.has(second_id):
-		var axis := forward
-		if use_pair_axis:
-			axis = _route_direction_for(first)
-			if axis.is_zero_approx():
-				axis = first.movement_direction
-			if axis.is_zero_approx():
-				axis = forward
-		var side := axis.orthogonal()
-		if randf() < 0.5:
-			side = -side
-		first.avoidance_sides[second_id] = side
-	var pair_side: Vector2 = first.avoidance_sides[second_id]
-	return pair_side if token == first else -pair_side
-
-
-func _clear_avoidance_side(token: CreatureToken, other: CreatureToken) -> void:
-	var first := token
-	var second := other
-	if first.get_instance_id() > second.get_instance_id():
-		first = other
-		second = token
-	first.avoidance_sides.erase(second.get_instance_id())
-
-
-func _can_advance_to(token: CreatureToken, candidate_position: Vector2) -> bool:
+func _can_step(token: CreatureToken, direction: Vector2, step_distance: float) -> bool:
+	var candidate_position := token.global_position + direction * step_distance
 	if not _can_traverse_position(token, candidate_position):
 		return false
-
 	for other in _all_live_creatures():
 		if other == token or not other.visible:
 			continue
@@ -1267,11 +1092,162 @@ func _can_advance_to(token: CreatureToken, candidate_position: Vector2) -> bool:
 			+ other.physical_radius_pixels
 			+ CREATURE_SEPARATION_GAP
 		)
-		var current_distance := token.global_position.distance_to(other.global_position)
 		var candidate_distance := candidate_position.distance_to(other.global_position)
-		if candidate_distance < minimum_distance and candidate_distance < current_distance:
+		if (
+			candidate_distance < minimum_distance
+			and candidate_distance < token.global_position.distance_to(other.global_position)
+		):
 			return false
 	return true
+
+
+func _update_stuck_state(token: CreatureToken, movement_speed: float, time_step: float) -> void:
+	if token.waypoints.is_empty():
+		token.stuck_seconds = 0.0
+		return
+	if token.stuck_seconds == 0.0:
+		token.stuck_anchor = token.global_position
+	token.stuck_seconds += time_step
+	if token.stuck_seconds < STUCK_CHECK_SECONDS:
+		return
+	var expected_progress := movement_speed * STUCK_CHECK_SECONDS * STUCK_MIN_PROGRESS_RATIO
+	var made_progress := token.global_position.distance_to(token.stuck_anchor) >= expected_progress
+	token.stuck_seconds = 0.0
+	if made_progress:
+		return
+	if _ask_idle_creature_to_make_way(token):
+		return
+	token.replan_count += 1
+	if token.replan_count > MAX_STUCK_REPLANS or not _replan_around_creatures(token):
+		token.waypoints.clear()
+		token.replan_count = 0
+		if token == selected_creature:
+			status_text = "%s cannot find a way past." % _creature_label(token)
+
+
+# A creature standing still in the way steps aside, like a person in a corridor.
+func _ask_idle_creature_to_make_way(token: CreatureToken) -> bool:
+	var goal: Vector2 = token.waypoints[-1]
+	var heading := (token.waypoints[0] - token.global_position).normalized()
+	var blocker: CreatureToken
+	var blocker_distance := INF
+	for other in _all_live_creatures():
+		if other == token or not other.visible or not _is_idle(other):
+			continue
+		var to_other := other.global_position - token.global_position
+		var reach := token.physical_radius_pixels + other.physical_radius_pixels + STEER_CREATURE_LOOKAHEAD
+		if to_other.length() < reach and heading.dot(to_other) > 0.0 and to_other.length() < blocker_distance:
+			blocker = other
+			blocker_distance = to_other.length()
+	if blocker == null:
+		return false
+	var lane_end := token.global_position + heading * (token.global_position.distance_to(goal) + 1.0)
+	var clearance := token.physical_radius_pixels + blocker.physical_radius_pixels + CREATURE_SEPARATION_GAP + 1.0
+	var best := Vector2.INF
+	var best_distance := 0.0
+	for ring in [10.0, 16.0, 24.0, 32.0]:
+		for step in range(16):
+			var candidate: Vector2 = blocker.global_position + Vector2.RIGHT.rotated(TAU * step / 16.0) * ring
+			if _distance_squared_to_segment(candidate, token.global_position, lane_end) < clearance * clearance:
+				continue
+			if not _can_traverse_position(blocker, candidate) or not _has_room_for_creature(blocker, candidate):
+				continue
+			if not _segment_has_terrain_clearance(
+				blocker.global_position, candidate, blocker.physical_radius_pixels
+			):
+				continue
+			if (candidate - blocker.global_position).dot(token.global_position - blocker.global_position) > 0.0:
+				continue
+			var from_mover := candidate.distance_to(token.global_position)
+			if from_mover > best_distance or not best.is_finite():
+				best = candidate
+				best_distance = from_mover
+		if best.is_finite():
+			break
+	if not best.is_finite():
+		# No room beside the lane: move on ahead of the mover instead.
+		for ring in [16.0, 24.0, 32.0, 44.0]:
+			var candidate: Vector2 = blocker.global_position + heading * ring
+			if (
+				_can_traverse_position(blocker, candidate)
+				and _has_room_for_creature(blocker, candidate)
+				and _segment_has_terrain_clearance(
+					blocker.global_position, candidate, blocker.physical_radius_pixels
+				)
+			):
+				best = candidate
+	if not best.is_finite():
+		return false
+	blocker.waypoints = [best]
+	if blocker != mole_token:
+		blocker.manual_order_active = true
+	else:
+		manual_move_active = true
+	return true
+
+
+func _is_idle(token: CreatureToken) -> bool:
+	if not token.waypoints.is_empty() or token.is_exiting_gate or token.manual_order_active:
+		return false
+	if token == mole_token:
+		return active_dig_cell == NO_CELL and not manual_move_active and not move_into_dug_cell
+	return true
+
+
+# Routes that squeeze past another creature are penalised rather than forbidden,
+# so a blocked creature prefers the long way round but can still go through when
+# nothing else exists.
+func _replan_around_creatures(token: CreatureToken) -> bool:
+	var target_position: Vector2 = token.waypoints[-1]
+	var crowd := PathCrowd.new()
+	crowd.start_position = token.global_position
+	crowd.penalty = CREATURE_PATH_PENALTY
+	for other in _all_live_creatures():
+		if other == token or not other.visible:
+			continue
+		crowd.positions.append(other.global_position)
+		crowd.clearances.append(
+			token.physical_radius_pixels
+			+ other.physical_radius_pixels
+			+ CREATURE_SEPARATION_GAP
+			+ CREATURE_PATH_MARGIN
+		)
+	var replacement := _plan_route(
+		token, _screen_to_cell(target_position), target_position, crowd
+	)
+	if replacement.is_empty():
+		return false
+	token.waypoints.clear()
+	token.waypoints.append_array(replacement)
+	return true
+
+
+func _plan_route(
+	token: CreatureToken,
+	destination_cell: Vector2i,
+	target_position: Vector2,
+	crowd: PathCrowd = null
+) -> Array[Vector2]:
+	var empty_route: Array[Vector2] = []
+	var start_cell := _screen_to_cell(token.global_position)
+	if start_cell == destination_cell:
+		var direct_route: Array[Vector2] = [target_position]
+		return direct_route
+	# Straight-line shortcuts are checked from cell centres, so a creature that is
+	# off-centre can fail smoothing; the full cell route is the reliable fallback.
+	for simplify in [true, false]:
+		var route := _find_path(
+			start_cell, destination_cell, token.physical_radius_pixels, crowd, simplify
+		)
+		if route.is_empty():
+			return empty_route
+		var waypoints := _smooth_route_from(
+			token.global_position, route, token.physical_radius_pixels
+		)
+		if not waypoints.is_empty():
+			waypoints[-1] = target_position
+			return waypoints
+	return empty_route
 
 
 func _can_traverse_position(token: CreatureToken, candidate_position: Vector2) -> bool:
@@ -1284,7 +1260,55 @@ func _can_traverse_position(token: CreatureToken, candidate_position: Vector2) -
 			return false
 	elif not _can_traverse(current_cell, candidate_cell):
 		return false
+	return _has_terrain_clearance(
+		candidate_position, token.physical_radius_pixels, token.gate_exit_start_cell
+	)
+
+
+func _has_terrain_clearance(
+	position: Vector2, radius: float, allowed_blocked_cell: Vector2i = NO_CELL
+) -> bool:
+	var center_cell := _screen_to_cell(position)
+	for x_offset in range(-2, 3):
+		for y_offset in range(-2, 3):
+			var cell := center_cell + Vector2i(x_offset, y_offset)
+			if allowed_blocked_cell != NO_CELL and cell == allowed_blocked_cell:
+				continue
+			if _is_walkable(cell):
+				continue
+			if _circle_overlaps_cell_diamond(position, radius, cell):
+				return false
 	return true
+
+
+func _circle_overlaps_cell_diamond(position: Vector2, radius: float, cell: Vector2i) -> bool:
+	var center := _cell_to_screen(cell)
+	var offset := position - center
+	var half_width := TILE_WIDTH * 0.5
+	var half_height := TILE_HEIGHT * 0.5
+	if absf(offset.x) / half_width + absf(offset.y) / half_height <= 1.0:
+		return true
+	if radius <= 0.0:
+		return false
+	var top := center + Vector2(0.0, -half_height)
+	var right := center + Vector2(half_width, 0.0)
+	var bottom := center + Vector2(0.0, half_height)
+	var left := center + Vector2(-half_width, 0.0)
+	var radius_squared := radius * radius
+	return (
+		_distance_squared_to_segment(position, top, right) < radius_squared
+		or _distance_squared_to_segment(position, right, bottom) < radius_squared
+		or _distance_squared_to_segment(position, bottom, left) < radius_squared
+		or _distance_squared_to_segment(position, left, top) < radius_squared
+	)
+
+
+func _distance_squared_to_segment(point: Vector2, start: Vector2, finish: Vector2) -> float:
+	var segment := finish - start
+	var projection := clampf(
+		(point - start).dot(segment) / segment.length_squared(), 0.0, 1.0
+	)
+	return point.distance_squared_to(start + segment * projection)
 
 
 func _nearest_enemy(token: CreatureToken) -> CreatureToken:
@@ -1435,7 +1459,10 @@ func _approach_cell(token: CreatureToken, target: CreatureToken) -> Vector2i:
 		if not _can_traverse(target.cell, candidate):
 			continue
 		var distance := token.global_position.distance_squared_to(_cell_to_screen(candidate))
-		if distance < best_distance and not _find_path(token.cell, candidate).is_empty():
+		if (
+			distance < best_distance
+			and not _find_path(token.cell, candidate, token.physical_radius_pixels).is_empty()
+		):
 			best_distance = distance
 			best_cell = candidate
 	return best_cell
@@ -1445,10 +1472,14 @@ func _combat_approach_position(
 	token: CreatureToken, target: CreatureToken, cell: Vector2i
 ) -> Vector2:
 	var center := _cell_to_screen(cell)
-	var best_position := center
+	var best_position := Vector2.INF
 	var best_distance := INF
 	for candidate in _position_candidates_in_cell(cell, center):
-		if _screen_to_cell(candidate) != cell or not _has_room_for_creature(token, cell, candidate):
+		if (
+			_screen_to_cell(candidate) != cell
+			or not _has_room_for_creature(token, candidate)
+			or not _has_terrain_clearance(candidate, token.physical_radius_pixels)
+		):
 			continue
 		var distance := candidate.distance_squared_to(target.global_position)
 		if distance < best_distance:
@@ -1473,11 +1504,15 @@ func _find_adjacent_open_cell(
 	gate_cell: Vector2i,
 	token: CreatureToken,
 	preferred_cell: Vector2i,
-	exit_position_out: Array[Vector2]
+	exit_route_out: Array[Vector2]
 ) -> Vector2i:
 	# Orthogonal exits come first; diagonals are used only when the four sides are blocked.
 	var candidate_cells: Array[Vector2i] = []
-	if preferred_cell != NO_CELL:
+	var preferred_delta := preferred_cell - gate_cell
+	if (
+		preferred_cell != NO_CELL
+		and maxi(absi(preferred_delta.x), absi(preferred_delta.y)) == 1
+	):
 		candidate_cells.append(preferred_cell)
 	for offset in PATH_DIRECTIONS:
 		var candidate: Vector2i = gate_cell + offset
@@ -1490,44 +1525,42 @@ func _find_adjacent_open_cell(
 			for position in _position_candidates_in_cell(candidate, _cell_to_screen(candidate)):
 				if (
 					_screen_to_cell(position) != candidate
-					or not _has_room_for_creature(token, candidate, position)
-					or not _gate_exit_route_is_clear(token, gate_cell, position)
+					or not _has_room_for_creature(token, position)
+					or not _has_terrain_clearance(position, token.physical_radius_pixels)
 				):
 					continue
-				exit_position_out.append(position)
+				var candidate_route := _gate_exit_route(
+					gate_cell, position, token.physical_radius_pixels
+				)
+				if candidate_route.is_empty():
+					continue
+				exit_route_out.append_array(candidate_route)
 				return candidate
 	return NO_CELL
 
 
-func _gate_exit_route_is_clear(
-	token: CreatureToken, gate_cell: Vector2i, destination: Vector2
-) -> bool:
-	var original_position := token.global_position
-	var original_cell := token.cell
+func _gate_exit_route(
+	gate_cell: Vector2i, destination: Vector2, physical_radius: float
+) -> Array[Vector2]:
+	var empty_route: Array[Vector2] = []
 	var start_position := _cell_to_screen(gate_cell)
-	var route := destination - start_position
-	var step_count := maxi(1, ceili(route.length() / MAX_MOVEMENT_STEP))
-	token.global_position = start_position
-	token.cell = gate_cell
-	for step in range(1, step_count + 1):
-		var candidate_position := start_position + route * (float(step) / step_count)
-		if not _can_advance_to(token, candidate_position):
-			token.global_position = original_position
-			token.cell = original_cell
-			return false
-		token.global_position = candidate_position
-	token.global_position = original_position
-	token.cell = original_cell
-	return true
+	var direct_route: Array[Vector2] = [destination]
+	if _waypoints_are_traversable(start_position, direct_route, physical_radius):
+		return direct_route
+	return empty_route
 
 
 func _find_path(
-	start: Vector2i, goal: Vector2i, blocked_cell: Vector2i = NO_CELL
+	start: Vector2i,
+	goal: Vector2i,
+	physical_radius: float = 0.0,
+	crowd: PathCrowd = null,
+	simplify: bool = true
 ) -> Array[Vector2i]:
 	var empty_path: Array[Vector2i] = []
 	if start == goal:
 		return empty_path
-	if goal == blocked_cell or not _is_walkable(goal):
+	if not _is_walkable(goal):
 		return empty_path
 
 	var frontier: Array[Vector2i] = [start]
@@ -1535,6 +1568,7 @@ func _find_path(
 	var costs: Dictionary = {start: 0.0}
 	var visited: Dictionary = {}
 	var found := false
+	var allowed_start_cell := start
 	while not frontier.is_empty():
 		var best_index := 0
 		for index in range(1, frontier.size()):
@@ -1550,12 +1584,17 @@ func _find_path(
 		for offset in PATH_DIRECTIONS:
 			var next_cell: Vector2i = current + offset
 			if (
-				not _can_traverse(current, next_cell, blocked_cell)
+				not _can_traverse(current, next_cell, physical_radius, allowed_start_cell)
 				or visited.has(next_cell)
 			):
 				continue
 			var edge_cost := _cell_to_screen(current).distance_to(_cell_to_screen(next_cell))
 			var new_cost := float(costs[current]) + edge_cost
+			if crowd != null and crowd.blocks_segment(
+				crowd.start_position if current == start else _cell_to_screen(current),
+				_cell_to_screen(next_cell)
+			):
+				new_cost += crowd.penalty
 			if new_cost >= float(costs.get(next_cell, 1.0e20)):
 				continue
 			costs[next_cell] = new_cost
@@ -1571,11 +1610,17 @@ func _find_path(
 	while cursor != start:
 		result.push_front(cursor)
 		cursor = previous[cursor]
-	return _simplify_path(start, result, blocked_cell)
+	if not simplify:
+		return result
+	return _simplify_path(start, result, physical_radius, allowed_start_cell, crowd)
 
 
 func _simplify_path(
-	start: Vector2i, route: Array[Vector2i], blocked_cell: Vector2i = NO_CELL
+	start: Vector2i,
+	route: Array[Vector2i],
+	physical_radius: float = 0.0,
+	allowed_start_cell: Vector2i = NO_CELL,
+	crowd: PathCrowd = null
 ) -> Array[Vector2i]:
 	var simplified: Array[Vector2i] = []
 	var anchor := start
@@ -1583,7 +1628,12 @@ func _simplify_path(
 	while index < route.size():
 		var farthest := index
 		for candidate in range(route.size() - 1, index - 1, -1):
-			if _line_is_clear(anchor, route[candidate], blocked_cell):
+			if crowd != null and crowd.blocks_segment(
+				crowd.start_position if anchor == start else _cell_to_screen(anchor),
+				_cell_to_screen(route[candidate])
+			):
+				continue
+			if _line_is_clear(anchor, route[candidate], physical_radius, allowed_start_cell):
 				farthest = candidate
 				break
 		simplified.append(route[farthest])
@@ -1593,19 +1643,25 @@ func _simplify_path(
 
 
 func _line_is_clear(
-	start: Vector2i, finish: Vector2i, blocked_cell: Vector2i = NO_CELL
+	start: Vector2i,
+	finish: Vector2i,
+	physical_radius: float = 0.0,
+	allowed_start_cell: Vector2i = NO_CELL
 ) -> bool:
 	var line := _grid_line(start, finish)
 	for index in range(1, line.size()):
-		if not _can_traverse(line[index - 1], line[index], blocked_cell):
+		if not _can_traverse(line[index - 1], line[index], physical_radius, allowed_start_cell):
 			return false
 	return true
 
 
 func _can_traverse(
-	from_cell: Vector2i, to_cell: Vector2i, blocked_cell: Vector2i = NO_CELL
+	from_cell: Vector2i,
+	to_cell: Vector2i,
+	physical_radius: float = 0.0,
+	allowed_blocked_cell: Vector2i = NO_CELL
 ) -> bool:
-	if to_cell == blocked_cell or not _inside_map(to_cell) or not _is_walkable(to_cell):
+	if not _inside_map(to_cell) or not _is_walkable(to_cell):
 		return false
 	var dx := to_cell.x - from_cell.x
 	var dy := to_cell.y - from_cell.y
@@ -1613,20 +1669,35 @@ func _can_traverse(
 		# Prevent diagonal movement from slipping between two solid rock corners.
 		var horizontal_cell := Vector2i(from_cell.x + dx, from_cell.y)
 		var vertical_cell := Vector2i(from_cell.x, from_cell.y + dy)
-		if (
-			horizontal_cell == blocked_cell
-			or not _is_walkable(horizontal_cell)
-		):
+		if not _is_walkable(horizontal_cell) or not _is_walkable(vertical_cell):
 			return false
-		if vertical_cell == blocked_cell or not _is_walkable(vertical_cell):
+	if physical_radius <= 0.0:
+		return true
+	return _segment_has_terrain_clearance(
+		_cell_to_screen(from_cell),
+		_cell_to_screen(to_cell),
+		physical_radius,
+		allowed_blocked_cell
+	)
+
+
+func _segment_has_terrain_clearance(
+	start: Vector2,
+	finish: Vector2,
+	radius: float,
+	allowed_blocked_cell: Vector2i = NO_CELL
+) -> bool:
+	var segment := finish - start
+	var sample_count := maxi(1, ceili(segment.length() / MAX_MOVEMENT_STEP))
+	for sample in range(sample_count + 1):
+		var position := start + segment * (float(sample) / sample_count)
+		if not _has_terrain_clearance(position, radius, allowed_blocked_cell):
 			return false
 	return true
 
 
 func _smooth_route_from(
-	start_position: Vector2,
-	route_cells: Array[Vector2i],
-	blocked_cell: Vector2i = NO_CELL
+	start_position: Vector2, route_cells: Array[Vector2i], physical_radius: float
 ) -> Array[Vector2]:
 	var waypoints: Array[Vector2] = []
 	if route_cells.is_empty():
@@ -1665,27 +1736,46 @@ func _smooth_route_from(
 			waypoints.append(point)
 
 	waypoints.append(corners[-1])
-	if not _waypoints_are_traversable(start_position, waypoints, blocked_cell):
+	if not _waypoints_are_traversable(start_position, waypoints, physical_radius):
 		waypoints.clear()
 		for cell in route_cells:
 			waypoints.append(_cell_to_screen(cell))
+		if not _waypoints_are_traversable(start_position, waypoints, physical_radius):
+			waypoints.clear()
 	return waypoints
 
 
 func _waypoints_are_traversable(
-	start_position: Vector2, waypoints: Array[Vector2], blocked_cell: Vector2i = NO_CELL
+	start_position: Vector2, waypoints: Array[Vector2], physical_radius: float = 0.0
 ) -> bool:
-	var previous_cell := _screen_to_cell(start_position)
-	if not _is_walkable(previous_cell):
-		return false
+	var start_cell := _screen_to_cell(start_position)
+	var allowed_start_cell := (
+		start_cell if _object_blocks_movement(start_cell) else NO_CELL
+	)
+	var previous_cell := start_cell
+	var previous_position := start_position
+	var has_left_start_cell := false
 	for point in waypoints:
-		var point_cell := _screen_to_cell(point)
-		if (
-			point_cell != previous_cell
-			and not _line_is_clear(previous_cell, point_cell, blocked_cell)
-		):
-			return false
-		previous_cell = point_cell
+		var segment := point - previous_position
+		var sample_count := maxi(1, ceili(segment.length() / MAX_MOVEMENT_STEP))
+		for sample in range(1, sample_count + 1):
+			var position := previous_position + segment * (float(sample) / sample_count)
+			var current_cell := _screen_to_cell(position)
+			if not _has_terrain_clearance(position, physical_radius, allowed_start_cell):
+				return false
+			if current_cell == previous_cell:
+				if not _is_walkable(current_cell) and not (
+					not has_left_start_cell
+					and current_cell == start_cell
+					and _object_blocks_movement(start_cell)
+				):
+					return false
+			elif not _can_traverse(previous_cell, current_cell):
+				return false
+			if current_cell != start_cell:
+				has_left_start_cell = true
+			previous_cell = current_cell
+		previous_position = point
 	return true
 
 
