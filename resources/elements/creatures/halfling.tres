@@ -15,3 +15,4 @@ faction = &"adventurer"
 stats = ExtResource("3")
 attack = ExtResource("4")
 vision_radius = 4
+sprite_body_diameter_pixels = 30.0

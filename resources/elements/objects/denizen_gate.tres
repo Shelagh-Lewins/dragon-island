@@ -12,6 +12,7 @@ region = Rect2(144, 0, 72, 36)
 script = ExtResource("2")
 scene = ExtResource("3")
 faction = &"denizen"
+blocks_movement = true
 provides_vision = true
 vision_radius = 4
 id = &"denizen_gate"

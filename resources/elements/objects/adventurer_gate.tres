@@ -12,5 +12,6 @@ region = Rect2(216, 0, 72, 36)
 script = ExtResource("2")
 scene = ExtResource("3")
 faction = &"adventurer"
+blocks_movement = true
 id = &"adventurer_gate"
 preview = SubResource("GatePreview")
