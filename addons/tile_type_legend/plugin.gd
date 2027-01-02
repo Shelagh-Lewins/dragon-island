@@ -38,9 +38,16 @@ func _create_palette() -> VBoxContainer:
 	panel.add_child(hint)
 	panel.add_child(HSeparator.new())
 
+	var scroll := ScrollContainer.new()
+	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	panel.add_child(scroll)
+
 	var list := VBoxContainer.new()
+	list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	list.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	panel.add_child(list)
+	scroll.add_child(list)
 
 	var catalog := load(ELEMENT_CATALOG_PATH) as LevelElementCatalog
 	if catalog == null:
@@ -52,6 +59,7 @@ func _create_palette() -> VBoxContainer:
 	_add_element_group(list, "Terrain", catalog.terrains)
 	_add_element_group(list, "Objects", catalog.objects)
 	_add_element_group(list, "Creatures", catalog.creatures)
+	_add_element_group(list, "Future Creatures (art only)", catalog.creature_artwork)
 	_add_element_group(list, "Traps", catalog.traps)
 	_add_element_group(list, "Decorations", catalog.decorations)
 	_add_element_group(list, "Markers", catalog.markers)
@@ -73,11 +81,15 @@ func _add_element_group(parent: VBoxContainer, title: String, definitions: Array
 func _create_element_row(definition: Resource) -> Control:
 	var row := HBoxContainer.new()
 	row.custom_minimum_size.y = 52.0
+	row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	row.add_theme_constant_override("separation", 10)
 
 	var preview := TextureRect.new()
 	preview.texture = definition.get("preview") as Texture2D
+	preview.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	preview.custom_minimum_size = Vector2(88.0, 48.0)
+	preview.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	preview.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	preview.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
 	row.add_child(preview)
 

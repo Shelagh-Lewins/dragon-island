@@ -1,4 +1,4 @@
-[gd_resource type="Resource" script_class="LevelElementCatalog" load_steps=11 format=3]
+[gd_resource type="Resource" script_class="LevelElementCatalog" load_steps=25 format=3]
 
 [ext_resource type="Script" path="res://scripts/data/level_element_catalog.gd" id="1"]
 [ext_resource type="Resource" path="res://resources/elements/terrain/rock.tres" id="2"]
@@ -10,8 +10,24 @@
 [ext_resource type="Resource" path="res://resources/elements/creatures/goblin.tres" id="8"]
 [ext_resource type="Resource" path="res://resources/elements/creatures/halfling.tres" id="9"]
 
+[ext_resource type="Resource" path="res://resources/elements/terrain/water.tres" id="10"]
+[ext_resource type="Resource" path="res://resources/elements/objects/mushroom.tres" id="11"]
+[ext_resource type="Resource" path="res://resources/elements/objects/mole_burrow.tres" id="12"]
+[ext_resource type="Resource" path="res://resources/elements/objects/goblin_nest.tres" id="13"]
+[ext_resource type="Resource" path="res://resources/elements/objects/halfling_bed.tres" id="14"]
+[ext_resource type="Resource" path="res://resources/elements/creature_artwork/cave_cat.tres" id="15"]
+[ext_resource type="Resource" path="res://resources/elements/creature_artwork/enchanter.tres" id="16"]
+[ext_resource type="Resource" path="res://resources/elements/creature_artwork/lizardkin.tres" id="17"]
+[ext_resource type="Resource" path="res://resources/elements/creature_artwork/elf.tres" id="18"]
+[ext_resource type="Resource" path="res://resources/elements/creature_artwork/wizard.tres" id="19"]
+[ext_resource type="Resource" path="res://resources/elements/creature_artwork/paladin.tres" id="20"]
+[ext_resource type="Resource" path="res://resources/elements/creature_artwork/barbarian.tres" id="21"]
+[ext_resource type="Resource" path="res://resources/elements/creature_artwork/fish.tres" id="22"]
+[ext_resource type="Resource" path="res://resources/elements/creature_artwork/rat.tres" id="23"]
+
 [resource]
 script = ExtResource("1")
-terrains = Array[TerrainDefinition]([ExtResource("2"), ExtResource("3"), ExtResource("4")])
-objects = Array[ObjectDefinition]([ExtResource("5"), ExtResource("6")])
+terrains = Array[TerrainDefinition]([ExtResource("2"), ExtResource("3"), ExtResource("4"), ExtResource("10")])
+objects = Array[ObjectDefinition]([ExtResource("5"), ExtResource("6"), ExtResource("11"), ExtResource("12"), ExtResource("13"), ExtResource("14")])
 creatures = Array[CreatureDefinition]([ExtResource("7"), ExtResource("8"), ExtResource("9")])
+creature_artwork = Array[LevelElementDefinition]([ExtResource("15"), ExtResource("16"), ExtResource("17"), ExtResource("18"), ExtResource("19"), ExtResource("20"), ExtResource("21"), ExtResource("22"), ExtResource("23")])

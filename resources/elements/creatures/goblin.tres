@@ -1,15 +1,17 @@
-[gd_resource type="Resource" script_class="CreatureDefinition" load_steps=6 format=3]
+[gd_resource type="Resource" script_class="CreatureDefinition" load_steps=7 format=3]
 
 [ext_resource type="Script" path="res://scripts/data/creature_definition.gd" id="1"]
 [ext_resource type="Texture2D" path="res://assets/creatures/goblin.svg" id="2"]
 [ext_resource type="Resource" path="res://resources/elements/creatures/goblin_stats.tres" id="3"]
 [ext_resource type="Resource" path="res://resources/elements/attacks/dagger.tres" id="4"]
 [ext_resource type="PackedScene" path="res://scenes/creatures/creature_token.tscn" id="5"]
+[ext_resource type="Texture2D" path="res://assets/concepts/goblin_concept.png" id="6"]
 
 [resource]
 script = ExtResource("1")
 id = &"goblin"
 preview = ExtResource("2")
+portrait = ExtResource("6")
 scene = ExtResource("5")
 faction = &"denizen"
 stats = ExtResource("3")

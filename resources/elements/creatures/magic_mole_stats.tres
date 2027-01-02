@@ -1,13 +1,13 @@
-[gd_resource type="Resource" script_class="CreatureStats" load_steps=2 format=3]
+[gd_resource type="Resource" script_class="CreatureStats" format=3 uid="uid://bpqgsmeg5b23h"]
 
-[ext_resource type="Script" path="res://scripts/data/creature_stats.gd" id="1"]
+[ext_resource type="Script" uid="uid://kwo3654s38ov" path="res://scripts/data/creature_stats.gd" id="1"]
 
 [resource]
 script = ExtResource("1")
-max_health = 10.0
-attack_damage = 0.0
-defence = 0.0
 aggression = 0.0
-walk_speed = 112.0
-run_speed = 168.0
-physical_diameter_m = 0.25
+self_preservation = 1.0
+idle_behaviour = "wander"
+wander_radius_cells = 1
+diet = Array[StringName]([&"mushroom"])
+can_traverse_water = true
+lair_type = &"mole_burrow"

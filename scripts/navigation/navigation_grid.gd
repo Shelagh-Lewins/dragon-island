@@ -28,6 +28,12 @@ var view_size_provider: Callable
 var cached_view_size := Vector2.ZERO
 # Callable(cell: Vector2i) -> bool: terrain alone allows walking here.
 var terrain_walkable: Callable
+# Callable(cell: Vector2i) -> bool: the cell is water, which only swimmers can enter.
+var is_water_cell: Callable
+# Routes through water cost this many times as much as the same distance over land.
+const WATER_PATH_COST := 2.0
+# The same map with water walkable, used by creatures that can traverse water.
+var swim_grid: NavigationGrid
 # Callable(cell: Vector2i) -> bool: a solid object (such as a Gate) occupies the cell.
 var object_blocks_movement: Callable
 
@@ -98,12 +104,16 @@ func configure_map(origin: Vector2i, width: int, height: int) -> void:
 	map_height = height
 	refresh_view_size()
 	invalidate_caches()
+	if swim_grid != null:
+		swim_grid.configure_map(origin, width, height)
 
 
 # Call whenever the viewport is resized; coordinates are cached for speed.
 func refresh_view_size() -> void:
 	if view_size_provider.is_valid():
 		cached_view_size = view_size_provider.call()
+	if swim_grid != null:
+		swim_grid.refresh_view_size()
 
 
 func invalidate_caches() -> void:
@@ -112,10 +122,14 @@ func invalidate_caches() -> void:
 	clearance_cache.clear()
 	region_cache.clear()
 	region_build = {}
+	if swim_grid != null:
+		swim_grid.invalidate_caches()
 
 
 # Only cells within the clearance window of a changed cell can be affected.
 func invalidate_around(cell: Vector2i) -> void:
+	if swim_grid != null:
+		swim_grid.invalidate_around(cell)
 	traverse_cache.clear()
 	region_cache.clear()
 	region_build = {}
@@ -145,6 +159,8 @@ func may_be_reachable(start: Vector2i, goal: Vector2i, physical_radius: float) -
 # Builds wanted regions until the time budget is spent (0 = finish them all).
 func advance_region_builds(budget_usec: int = 0) -> void:
 	var started := Time.get_ticks_usec()
+	if swim_grid != null:
+		swim_grid.advance_region_builds(budget_usec)
 	while not wanted_region_radii.is_empty():
 		var radius: float = wanted_region_radii[0]
 		if region_cache.has(radius):
@@ -238,6 +254,27 @@ func squared_distance_to_cell_diamond(position: Vector2, cell: Vector2i) -> floa
 			distance_squared_to_segment(position, left, top)
 		)
 	)
+
+
+func is_water(cell: Vector2i) -> bool:
+	return is_water_cell.is_valid() and is_water_cell.call(cell)
+
+
+# The grid a creature navigates on: swimmers also treat water as walkable.
+func grid_for(can_swim: bool) -> NavigationGrid:
+	if not can_swim:
+		return self
+	if swim_grid == null:
+		swim_grid = NavigationGrid.new()
+		swim_grid.view_size_provider = func() -> Vector2:
+			return view_size_provider.call() if view_size_provider.is_valid() else Vector2.ZERO
+		swim_grid.terrain_walkable = func(cell: Vector2i) -> bool:
+			return terrain_walkable.call(cell) or is_water(cell)
+		swim_grid.object_blocks_movement = func(cell: Vector2i) -> bool:
+			return object_blocks_movement.call(cell)
+		swim_grid.is_water_cell = func(cell: Vector2i) -> bool: return is_water(cell)
+		swim_grid.configure_map(map_origin, map_width, map_height)
+	return swim_grid
 
 
 func is_walkable(cell: Vector2i) -> bool:

@@ -1,6 +1,6 @@
-[gd_resource type="Resource" script_class="CreatureStats" load_steps=2 format=3]
+[gd_resource type="Resource" script_class="CreatureStats" format=3 uid="uid://c3mv1yjkasnx2"]
 
-[ext_resource type="Script" path="res://scripts/data/creature_stats.gd" id="1"]
+[ext_resource type="Script" uid="uid://kwo3654s38ov" path="res://scripts/data/creature_stats.gd" id="1"]
 
 [resource]
 script = ExtResource("1")
@@ -8,8 +8,12 @@ max_health = 16.0
 attack_damage = 5.0
 defence = 1.0
 aggression = 0.8
-walk_speed = 104.0
-run_speed = 156.0
-physical_diameter_m = 0.25
 self_preservation = 0.25
 idle_behaviour = "wander"
+idle_time_max_seconds = 6.0
+diet = Array[StringName]([&"mushroom"])
+hunger_seconds_to_critical = 480.0
+fatigue_seconds_to_critical = 400.0
+walk_speed = 104.0
+run_speed = 156.0
+lair_type = &"goblin_nest"

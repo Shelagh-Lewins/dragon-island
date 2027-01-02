@@ -75,6 +75,8 @@ func expand(current: Vector2i) -> void:
 		):
 			continue
 		var edge_cost := grid.cell_to_screen(current).distance_to(grid.cell_to_screen(next_cell))
+		if grid.is_water(next_cell):
+			edge_cost *= NavigationGrid.WATER_PATH_COST
 		var new_cost := float(costs[current]) + edge_cost
 		if crowd != null and crowd.blocks_segment(
 			crowd.start_position if current == start else grid.cell_to_screen(current),

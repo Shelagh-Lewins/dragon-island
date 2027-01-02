@@ -38,6 +38,18 @@ var creature_bucket_keys: Dictionary = {}
 var largest_creature_radius := 0.0
 
 
+# Swimmers slow down while standing in water.
+func terrain_speed_multiplier(token: CreatureToken) -> float:
+	if token.stats.can_traverse_water and grid.is_water(grid.screen_to_cell(token.global_position)):
+		return token.stats.water_speed_multiplier
+	return 1.0
+
+
+# The grid a creature navigates on: swimmers may cross water.
+func grid_of(token: CreatureToken) -> NavigationGrid:
+	return grid.grid_for(token.stats.can_traverse_water)
+
+
 func _init(navigation_grid: NavigationGrid) -> void:
 	grid = navigation_grid
 
@@ -99,7 +111,7 @@ func advance_along_waypoints(
 	token: CreatureToken, waypoints: Array[Vector2], time_step: float, movement_speed: float
 ) -> void:
 	token.is_moving = false
-	var remaining_distance := movement_speed * time_step
+	var remaining_distance := movement_speed * time_step * terrain_speed_multiplier(token)
 	while remaining_distance > 0.0 and not waypoints.is_empty():
 		var offset := waypoints[0] - token.global_position
 		var distance := offset.length()
@@ -126,7 +138,7 @@ func advance_along_waypoints(
 func release_gate_exit(token: CreatureToken) -> void:
 	if (
 		token.gate_exit_start_cell != NO_CELL
-		and grid.has_terrain_clearance(token.global_position, token.physical_radius_pixels)
+		and grid_of(token).has_terrain_clearance(token.global_position, token.physical_radius_pixels)
 	):
 		token.gate_exit_start_cell = NO_CELL
 
@@ -148,7 +160,7 @@ func steer_direction(
 			direction = desired_direction.rotated(angle * side)
 		if not can_step(token, direction, step_distance):
 			continue
-		if index > 0 and not grid.segment_has_terrain_clearance(
+		if index > 0 and not grid_of(token).segment_has_terrain_clearance(
 			token.global_position,
 			token.global_position + direction * STEER_TERRAIN_LOOKAHEAD,
 			token.physical_radius_pixels,
@@ -272,7 +284,7 @@ func process_replans(budget_usec: int = REPLAN_BUDGET_USEC) -> void:
 			if not search.run(remaining):
 				return
 			job["finisher"] = RouteFinisher.new(
-				grid, search, token.global_position, job["target"], token.physical_radius_pixels
+				grid_of(token), search, token.global_position, job["target"], token.physical_radius_pixels
 			)
 			remaining = budget_usec - (Time.get_ticks_usec() - started)
 			if remaining <= 0:
@@ -320,7 +332,7 @@ func ask_idle_creature_to_make_way(token: CreatureToken) -> bool:
 				continue
 			if not can_traverse_position(blocker, candidate) or not has_room_for_creature(blocker, candidate):
 				continue
-			if not grid.segment_has_terrain_clearance(
+			if not grid_of(blocker).segment_has_terrain_clearance(
 				blocker.global_position, candidate, blocker.physical_radius_pixels
 			):
 				continue
@@ -339,7 +351,7 @@ func ask_idle_creature_to_make_way(token: CreatureToken) -> bool:
 			if (
 				can_traverse_position(blocker, candidate)
 				and has_room_for_creature(blocker, candidate)
-				and grid.segment_has_terrain_clearance(
+				and grid_of(blocker).segment_has_terrain_clearance(
 					blocker.global_position, candidate, blocker.physical_radius_pixels
 				)
 			):
@@ -382,14 +394,14 @@ func plan_route(
 	crowd: PathCrowd = null
 ) -> Array[Vector2]:
 	var empty_route: Array[Vector2] = []
-	var start_cell := grid.screen_to_cell(token.global_position)
+	var start_cell := grid_of(token).screen_to_cell(token.global_position)
 	if start_cell == destination_cell:
 		var direct_route: Array[Vector2] = [target_position]
 		return direct_route
-	if not grid.may_be_reachable(start_cell, destination_cell, token.physical_radius_pixels):
+	if not grid_of(token).may_be_reachable(start_cell, destination_cell, token.physical_radius_pixels):
 		return empty_route
 	var search := PathSearch.new(
-		grid, start_cell, destination_cell, token.physical_radius_pixels, crowd
+		grid_of(token), start_cell, destination_cell, token.physical_radius_pixels, crowd
 	)
 	search.run()
 	return finish_route(token, search, target_position)
@@ -400,7 +412,7 @@ func finish_route(
 	token: CreatureToken, search: PathSearch, target_position: Vector2
 ) -> Array[Vector2]:
 	var finisher := RouteFinisher.new(
-		grid, search, token.global_position, target_position, token.physical_radius_pixels
+		grid_of(token), search, token.global_position, target_position, token.physical_radius_pixels
 	)
 	finisher.run(0)
 	return finisher.waypoints
@@ -413,19 +425,19 @@ func request_route(
 	token: CreatureToken, destination_cell: Vector2i, target_position: Vector2, on_done: Callable
 ) -> void:
 	cancel_route_request(token)
-	var start_cell := grid.screen_to_cell(token.global_position)
+	var start_cell := grid_of(token).screen_to_cell(token.global_position)
 	if start_cell == destination_cell:
 		var direct_route: Array[Vector2] = [target_position]
 		on_done.call(direct_route)
 		return
-	if not grid.may_be_reachable(start_cell, destination_cell, token.physical_radius_pixels):
+	if not grid_of(token).may_be_reachable(start_cell, destination_cell, token.physical_radius_pixels):
 		var no_route: Array[Vector2] = []
 		on_done.call(no_route)
 		return
 	pending_routes.append(
 		{
 			"token": token,
-			"search": PathSearch.new(grid, start_cell, destination_cell, token.physical_radius_pixels),
+			"search": PathSearch.new(grid_of(token), start_cell, destination_cell, token.physical_radius_pixels),
 			"target": target_position,
 			"on_done": on_done,
 		}
@@ -446,16 +458,16 @@ func has_route_request(token: CreatureToken) -> bool:
 
 
 func can_traverse_position(token: CreatureToken, candidate_position: Vector2) -> bool:
-	var current_cell := grid.screen_to_cell(token.global_position)
-	var candidate_cell := grid.screen_to_cell(candidate_position)
+	var current_cell := grid_of(token).screen_to_cell(token.global_position)
+	var candidate_cell := grid_of(token).screen_to_cell(candidate_position)
 	if current_cell == candidate_cell:
-		if not grid.is_walkable(candidate_cell) and not (
-			grid.object_blocks_movement.call(current_cell) and token.cell == current_cell
+		if not grid_of(token).is_walkable(candidate_cell) and not (
+			grid_of(token).object_blocks_movement.call(current_cell) and token.cell == current_cell
 		):
 			return false
-	elif not grid.can_traverse(current_cell, candidate_cell):
+	elif not grid_of(token).can_traverse(current_cell, candidate_cell):
 		return false
-	return grid.has_terrain_clearance(
+	return grid_of(token).has_terrain_clearance(
 		candidate_position, token.physical_radius_pixels, token.gate_exit_start_cell
 	)
 

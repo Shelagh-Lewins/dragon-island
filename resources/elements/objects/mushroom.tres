@@ -1,0 +1,16 @@
+[gd_resource type="Resource" script_class="FoodDefinition" load_steps=5 format=3 uid="uid://bdr14pw6c17s0"]
+
+[ext_resource type="Script" uid="uid://b47b512l3paix" path="res://scripts/data/food_definition.gd" id="1"]
+[ext_resource type="PackedScene" path="res://scenes/objects/food_object.tscn" id="2"]
+[ext_resource type="Texture2D" path="res://assets/concepts/mushroom_concept.png" id="3"]
+[ext_resource type="Texture2D" path="res://assets/objects/mushroom.svg" id="4"]
+
+[resource]
+script = ExtResource("1")
+spread_seconds_min = 60.0
+spread_seconds_max = 120.0
+spontaneous_seconds_average = 300.0
+preview = ExtResource("4")
+portrait = ExtResource("3")
+scene = ExtResource("2")
+id = &"mushroom"

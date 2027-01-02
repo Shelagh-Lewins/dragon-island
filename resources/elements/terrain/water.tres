@@ -1,0 +1,15 @@
+[gd_resource type="Resource" script_class="TerrainDefinition" format=3 uid="uid://b0pnfl8ir4b3n"]
+
+[ext_resource type="Script" uid="uid://bns3150lbwgah" path="res://scripts/data/terrain_definition.gd" id="1"]
+[ext_resource type="Texture2D" uid="uid://bgfpdvrrdmpfa" path="res://assets/terrain_atlas.png" id="2"]
+
+[sub_resource type="AtlasTexture" id="Preview"]
+atlas = ExtResource("2")
+region = Rect2(216, 0, 72, 36)
+
+[resource]
+script = ExtResource("1")
+atlas_coords = Vector2i(3, 0)
+blocks_vision = false
+id = &"water"
+preview = SubResource("Preview")

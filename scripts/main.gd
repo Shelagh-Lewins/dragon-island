@@ -31,6 +31,14 @@ const MOLE_ARRIVAL_SECONDS := 5.0
 const GOBLIN_ARRIVAL_SECONDS := 10.0
 const HALFLING_ARRIVAL_SECONDS := 20.0
 const SPAWN_RETRY_SECONDS := 0.5
+const FOOD_EAT_REACH := 16.0
+const FOOD_ARRIVAL_REACH := 40.0
+const FOOD_RETRY_SECONDS := 5.0
+const LAIR_REACH := 12.0
+const LAIR_RETRY_SECONDS := 8.0
+const LAIR_MIN_SPACING_CELLS := 2
+const LAIR_WALL_WEIGHT := 50.0
+const FOOD_SPREAD_ATTEMPTS := 8
 const VISION_RADIUS := 4
 const NO_CELL := NavigationGrid.NO_CELL
 const DIG_APPROACH_DIRECTIONS := [Vector2i.LEFT, Vector2i.RIGHT, Vector2i.UP, Vector2i.DOWN]
@@ -49,7 +57,22 @@ var mole_definition: CreatureDefinition
 var goblin_definition: CreatureDefinition
 var halfling_definition: CreatureDefinition
 var creature_tokens: Array[CreatureToken] = []
+var food_objects: Array[FoodObject] = []
+var lair_objects: Array[LairObject] = []
+# FoodDefinition id -> accumulated expected spontaneous appearances not yet rolled for.
+var spontaneous_food_expected: Dictionary = {}
+var spontaneous_food_enabled := true
+var spontaneous_food_elapsed := 0.0
+const SPONTANEOUS_FOOD_INTERVAL := 1.0
 var visible_cells: Dictionary = {}
+# Vision sources seeing each visible cell: cell -> Array[Vector3] of (x, y, radius) in
+# cell units. Tile corners fade with their true distance from these, so the fade is circular.
+var vision_sources: Dictionary = {}
+const VISION_FADE_TILES := 2.5
+# Tile corners in cell units, in the order top, right, bottom, left.
+const DIAMOND_CORNERS: Array[Vector2] = [
+	Vector2(-0.5, -0.5), Vector2(0.5, -0.5), Vector2(0.5, 0.5), Vector2(-0.5, 0.5)
+]
 # Set when a creature changes cell; vision is recomputed once per frame.
 var vision_dirty := false
 var explored_cells: Dictionary = {}
@@ -76,6 +99,8 @@ var move_into_dug_cell := false
 var manual_move_active := false
 var manual_route_pending := false
 var selected_creature: CreatureToken
+# A lair or food item whose details are shown; it cannot be given orders.
+var inspected_object: Node2D
 var tracked_creature: CreatureToken
 var paused := false
 var speed_index := 0
@@ -101,10 +126,12 @@ func _ready() -> void:
 	grid.terrain_walkable = func(cell: Vector2i) -> bool:
 		return _is_walkable_type(str(cells.get(cell, "rock")))
 	grid.object_blocks_movement = _object_blocks_movement
+	grid.is_water_cell = func(cell: Vector2i) -> bool: return cells.get(cell, "") == "water"
 	navigator.creatures_source = _all_live_creatures
 	brain.grid = grid
 	brain.navigator = navigator
 	brain.detect_enemies = _detect_enemies
+	brain.find_food = _find_food_for
 	navigator.is_idle = _is_idle
 	navigator.route_abandoned.connect(_on_route_abandoned)
 	navigator.make_way_requested.connect(_on_make_way_requested)
@@ -142,6 +169,7 @@ func _ready() -> void:
 		if not found_denizen_gate and gate.definition != null and gate.definition.faction == &"denizen":
 			mole_start_cell = gate_cell
 			found_denizen_gate = true
+	_register_scene_food()
 	mole_token.initialize(mole_definition, mole_start_cell, PIXELS_PER_METER)
 	resource_cells[grid.map_origin + Vector2i(6, 5)] = "Glow crystal"
 	mole_token.global_position = grid.cell_to_screen(mole_start_cell)
@@ -152,6 +180,8 @@ func _ready() -> void:
 
 
 func _process(delta: float) -> void:
+	if not paused:
+		_advance_death_animations(delta * speed_options[speed_index])
 	if paused or not game_outcome.is_empty():
 		for token in _all_live_creatures():
 			token.is_moving = false
@@ -168,6 +198,12 @@ func _process(delta: float) -> void:
 		return
 
 	navigator.rebuild_creature_index()
+	# Needs follow simulation time for every living creature, visible or not.
+	for token in _all_live_creatures():
+		token.advance_needs(delta * speed_options[speed_index], _exertion_of(token))
+	_check_needs_deaths()
+	_process_food(delta * speed_options[speed_index])
+	_process_lairs(delta * speed_options[speed_index])
 	_process_mole(delta)
 	_process_combat_creatures(delta)
 	navigator.process_replans()
@@ -185,17 +221,25 @@ func _process_mole(delta: float) -> void:
 		mole_token.is_moving = false
 		mole_token.set_dig_animation(false, Vector2.DOWN, 0.0)
 		return
+	var time_step := delta * speed_options[speed_index]
+	var is_fleeing := _process_mole_fleeing(time_step)
+	var movement_speed := mole_token.stats.walk_speed
+	if is_fleeing:
+		movement_speed = mole_token.stats.run_speed
+		mole_token.set_dig_animation(false, Vector2.DOWN, 0.0)
 	navigator.advance_along_waypoints(
 		mole_token,
 		mole_token.waypoints,
-		delta * speed_options[speed_index],
-		mole_token.stats.walk_speed
+		time_step,
+		movement_speed
 	)
 
 	var cell_under_mole := grid.screen_to_cell(mole_token.global_position)
-	if grid.inside_map(cell_under_mole) and grid.is_walkable(cell_under_mole) and cell_under_mole != mole_token.cell:
+	if grid.inside_map(cell_under_mole) and navigator.grid_of(mole_token).is_walkable(cell_under_mole) and cell_under_mole != mole_token.cell:
 		mole_token.cell = cell_under_mole
 		vision_dirty = true
+	if is_fleeing:
+		return
 
 	var digging_at_face := active_dig_cell != NO_CELL and mole_token.waypoints.is_empty()
 	var direction_to_rock := (
@@ -206,6 +250,8 @@ func _process_mole(delta: float) -> void:
 	mole_token.set_dig_animation(
 		digging_at_face, direction_to_rock, delta * speed_options[speed_index]
 	)
+	if _process_mole_idle_wander(time_step):
+		return
 	if mole_token.waypoints.is_empty():
 		if not mole_token.is_exiting_gate:
 			mole_token.gate_exit_start_cell = NO_CELL
@@ -213,6 +259,9 @@ func _process_mole(delta: float) -> void:
 			mole_token.is_exiting_gate = false
 			mole_token.gate_exit_start_cell = NO_CELL
 			status_text = "The Magic Mole has moved clear of the Denizen Gate. Click it to select it."
+		elif active_dig_cell != NO_CELL and not _can_perform(mole_token, CreatureAction.DIG):
+			status_text = "The Magic Mole cannot dig while in water."
+			_cancel_active_dig()
 		elif active_dig_cell != NO_CELL:
 			dig_progress += delta * speed_options[speed_index]
 			if dig_progress >= mole_definition.dig_seconds:
@@ -230,6 +279,138 @@ func _process_mole(delta: float) -> void:
 	if dig_candidate_retry and dig_assignment_pending:
 		dig_candidate_retry = false
 		_request_next_dig_candidate()
+
+
+func _process_mole_fleeing(time_step: float) -> bool:
+	var health_fraction := mole_token.current_health / mole_token.stats.max_health
+	if (
+		health_fraction < mole_token.stats.self_preservation
+		and not _detect_enemies(mole_token).is_empty()
+	):
+		var decision: CreatureBrain.Decision = brain.decide(mole_token, time_step)
+		if decision.action == CreatureBrain.Action.FLEE:
+			if (
+				mole_token.behaviour_action != CreatureBrain.Action.FLEE
+				or manual_move_active
+				or manual_route_pending
+				or dig_assignment_pending
+				or active_dig_cell != NO_CELL
+				or move_into_dug_cell
+			):
+				_interrupt_mole_work_for_flee()
+			_begin_behaviour(mole_token, decision.action)
+			if decision.destination != NO_CELL:
+				_start_route_to_cell(mole_token, decision.destination, mole_token.stats.run_speed)
+			mole_token.movement_speed = mole_token.stats.run_speed
+			return true
+	if mole_token.behaviour_action == CreatureBrain.Action.FLEE:
+		if not mole_token.waypoints.is_empty() or navigator.has_route_request(mole_token):
+			mole_token.movement_speed = mole_token.stats.run_speed
+			return true
+		_begin_behaviour(mole_token, CreatureBrain.Action.IDLE)
+		brain.reset_idle_behavior(mole_token)
+	mole_token.movement_speed = mole_token.stats.walk_speed
+	return false
+
+
+func _process_mole_idle_wander(time_step: float) -> bool:
+	mole_token.lair_retry_remaining = maxf(0.0, mole_token.lair_retry_remaining - time_step)
+	if not mole_token.is_exiting_gate and _wants_rest(mole_token):
+		# Needing rest outranks player orders; a queued dig list resumes after waking.
+		if (
+			manual_move_active
+			or manual_route_pending
+			or dig_assignment_pending
+			or active_dig_cell != NO_CELL
+			or move_into_dug_cell
+		):
+			_drop_mole_orders_for_rest()
+		brain.reset_idle_behavior(mole_token)
+		_begin_behaviour(mole_token, CreatureBrain.Action.REST)
+		_rest_in_lair(mole_token)
+		return true
+	if (
+		manual_move_active
+		or manual_route_pending
+		or dig_assignment_pending
+		or active_dig_cell != NO_CELL
+		or move_into_dug_cell
+		or not dig_orders.is_empty()
+		or mole_token.is_exiting_gate
+	):
+		_stop_mole_idle_wander()
+		return false
+	_end_rest(mole_token)
+	var feeding := CreatureBrain.Decision.new()
+	if brain.decide_food(mole_token, feeding, time_step):
+		brain.reset_idle_behavior(mole_token)
+		_begin_behaviour(mole_token, CreatureBrain.Action.EAT)
+		_seek_food(mole_token, feeding.food)
+		return true
+	_stop_mole_feeding()
+	if mole_token.stats.idle_behaviour != "wander":
+		_stop_mole_idle_wander()
+		return false
+	var health_fraction := mole_token.current_health / mole_token.stats.max_health
+	if (
+		health_fraction < mole_token.stats.self_preservation
+		and not _detect_enemies(mole_token).is_empty()
+	):
+		_stop_mole_idle_wander()
+		return false
+	var decision := CreatureBrain.Decision.new()
+	brain.decide_idle(mole_token, decision, time_step)
+	if decision.stop_movement:
+		navigator.cancel_route_request(mole_token)
+		mole_token.waypoints.clear()
+	if decision.destination != NO_CELL:
+		_start_route_to_cell(mole_token, decision.destination, mole_token.stats.walk_speed)
+	return true
+
+
+func _stop_mole_feeding() -> void:
+	if mole_token.behaviour_action == CreatureBrain.Action.EAT:
+		navigator.cancel_route_request(mole_token)
+		mole_token.waypoints.clear()
+		mole_token.food_target_id = 0
+		_begin_behaviour(mole_token, CreatureBrain.Action.IDLE)
+
+
+func _stop_mole_idle_wander() -> void:
+	_end_rest(mole_token)
+	_stop_mole_feeding()
+	if mole_token.idle_wandering:
+		navigator.cancel_route_request(mole_token)
+		mole_token.waypoints.clear()
+	brain.reset_idle_behavior(mole_token)
+
+
+func _wants_rest(token: CreatureToken) -> bool:
+	return _detect_enemies(token).is_empty() and brain.decide_rest(token, CreatureBrain.Decision.new())
+
+
+func _drop_mole_orders_for_rest() -> void:
+	_clear_mole_work()
+	status_text = "The Magic Mole is too worn out to continue and goes to rest."
+
+
+func _interrupt_mole_work_for_flee() -> void:
+	_clear_mole_work()
+	status_text = "The injured Magic Mole is fleeing from danger."
+
+
+func _clear_mole_work() -> void:
+	navigator.cancel_route_request(mole_token)
+	brain.reset_idle_behavior(mole_token)
+	manual_move_active = false
+	manual_route_pending = false
+	_cancel_dig_assignment()
+	active_dig_cell = NO_CELL
+	dig_progress = 0.0
+	dig_assignment_failed = false
+	move_into_dug_cell = false
+	mole_token.waypoints.clear()
+	mole_token.set_dig_animation(false, Vector2.DOWN, 0.0)
 
 
 func _draw() -> void:
@@ -271,10 +452,15 @@ func _draw_cell(cell: Vector2i) -> void:
 	var is_visible: bool = visible_cells.has(cell)
 	var tile_type: String = cells.get(cell, "rock") if is_visible else remembered_cells.get(cell, "rock")
 	var is_open := _is_walkable_type(tile_type)
+	var corner_strength: Array[float] = [0.0, 0.0, 0.0, 0.0]
+	if is_visible:
+		corner_strength = _corner_strengths(cell)
 	var fill_color: Color
 
 	if tile_type == "adamant":
 		fill_color = Color("3d4763")
+	elif tile_type == "water":
+		fill_color = Color("2f6797") if (cell.x + cell.y) % 2 == 0 else Color("35709f")
 	elif is_open:
 		fill_color = Color("55483b") if (cell.x + cell.y) % 2 == 0 else Color("5e4e3e")
 	else:
@@ -282,9 +468,8 @@ func _draw_cell(cell: Vector2i) -> void:
 		# Give the rock a shallow front face so the map reads as a carved volume.
 		var left_face := Color("414b46")
 		var right_face := Color("343e3b")
-		if not is_visible:
-			left_face = left_face.darkened(0.62)
-			right_face = right_face.darkened(0.62)
+		left_face = left_face.darkened(0.62 * (1.0 - (corner_strength[3] + corner_strength[2]) * 0.5))
+		right_face = right_face.darkened(0.62 * (1.0 - (corner_strength[1] + corner_strength[2]) * 0.5))
 		draw_colored_polygon(
 			PackedVector2Array([left, bottom, bottom + Vector2(0, 7), left + Vector2(0, 7)]),
 			left_face
@@ -294,10 +479,10 @@ func _draw_cell(cell: Vector2i) -> void:
 			right_face
 		)
 
-	if not is_visible:
-		fill_color = fill_color.darkened(0.62)
-
-	draw_colored_polygon(diamond, fill_color)
+	var corner_colors := PackedColorArray()
+	for strength: float in corner_strength:
+		corner_colors.append(fill_color.darkened(0.62 * (1.0 - strength)))
+	draw_polygon(diamond, corner_colors)
 	var edge_color := Color("202b2a") if is_visible else Color("11191c")
 	draw_polyline(PackedVector2Array([top, right, bottom, left, top]), edge_color, 1.5, true)
 	if tile_type == "adamant":
@@ -310,6 +495,20 @@ func _draw_cell(cell: Vector2i) -> void:
 		if cell == active_dig_cell and dig_progress > 0.0:
 			var percent := clampf(dig_progress / mole_definition.dig_seconds, 0.0, 1.0)
 			draw_rect(Rect2(center + Vector2(-22, 13), Vector2(44 * percent, 4)), Color("ffd166"))
+
+
+# Brightness (0 = remembered, 1 = fully lit) at each corner of a visible tile.
+func _corner_strengths(cell: Vector2i) -> Array[float]:
+	var result: Array[float] = []
+	var sources: Array = vision_sources.get(cell, [])
+	for corner in DIAMOND_CORNERS:
+		var strength := 0.0
+		for source: Vector3 in sources:
+			var distance := (Vector2(cell) + corner).distance_to(Vector2(source.x, source.y))
+			var fade_start := source.z - VISION_FADE_TILES
+			strength = maxf(strength, clampf(1.0 - (distance - fade_start) / (VISION_FADE_TILES + 0.5), 0.0, 1.0))
+		result.append(strength)
+	return result
 
 
 func _object_blocks_movement(cell: Vector2i) -> bool:
@@ -375,6 +574,8 @@ func _draw_interface(view_size: Vector2) -> void:
 	)
 	_draw_button(Rect2(700, 88, 96, 32), "Reset view", false)
 
+	_draw_creature_panel(font, view_size)
+
 	var footer := Rect2(0, view_size.y - 48, view_size.x, 48)
 	draw_rect(footer, Color("11191f"))
 	draw_string(font, Vector2(20, view_size.y - 19), status_text, HORIZONTAL_ALIGNMENT_LEFT, view_size.x - 240, 14, Color("e8ddc7"))
@@ -388,6 +589,141 @@ func _draw_interface(view_size: Vector2) -> void:
 	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 
 
+func _creature_panel_rect(view_size: Vector2) -> Rect2:
+	return Rect2(view_size.x - 236.0, 144.0, 216.0, 196.0)
+
+
+func _has_info_panel() -> bool:
+	return selected_creature != null or _inspected_object_valid()
+
+
+func _inspected_object_valid() -> bool:
+	return inspected_object != null and is_instance_valid(inspected_object)
+
+
+func _draw_creature_panel(font: Font, view_size: Vector2) -> void:
+	if _inspected_object_valid():
+		_draw_object_panel(font, view_size)
+		return
+	if selected_creature == null or not is_instance_valid(selected_creature):
+		return
+	var token := selected_creature
+	var panel := _creature_panel_rect(view_size)
+	draw_rect(panel, Color(0.067, 0.098, 0.122, 0.92))
+	draw_rect(panel, Color("84938a"), false, 1.0)
+	var faction_color := Color("75a7ff") if token.definition.faction == &"denizen" else Color("f2e8d5")
+	var header_width := panel.size.x - 28.0
+	if token.definition.portrait != null:
+		header_width -= 64.0
+		var portrait_rect := Rect2(
+			panel.position + Vector2(panel.size.x - 62.0, 4.0),
+			Vector2(56.0, 56.0)
+		)
+		draw_texture_rect(token.definition.portrait, portrait_rect, false)
+	draw_string(font, panel.position + Vector2(14, 28), _creature_label(token), HORIZONTAL_ALIGNMENT_LEFT, header_width, 18, Color("f1dfbd"))
+	draw_string(font, panel.position + Vector2(14, 47), String(token.definition.faction).capitalize(), HORIZONTAL_ALIGNMENT_LEFT, header_width, 12, faction_color)
+
+	draw_string(font, panel.position + Vector2(panel.size.x - 14 - 110, 47), _creature_state_text(token), HORIZONTAL_ALIGNMENT_RIGHT, 110, 12, Color("e8ddc7"))
+	var health_fraction := clampf(token.current_health / token.stats.max_health, 0.0, 1.0)
+	var energy := 1.0 - token.fatigue
+	var food := 1.0 - token.hunger
+	_draw_panel_bar(font, panel, 62.0, "Health", health_fraction, "%d%%" % ceili(health_fraction * 100.0), Color("75ed72"), false, health_fraction <= CreatureToken.CRITICAL_FRACTION)
+	_draw_panel_bar(font, panel, 98.0, "Energy", energy, "%d%%" % roundi(energy * 100.0), Color("8fa7e8"), false, energy <= CreatureToken.CRITICAL_FRACTION)
+	_draw_panel_bar(font, panel, 134.0, "Food", food, "%d%%" % roundi(food * 100.0), Color("e8b06a"), false, food <= CreatureToken.CRITICAL_FRACTION)
+	draw_string(font, panel.position + Vector2(14, 184), "Level %d" % token.experience_level, HORIZONTAL_ALIGNMENT_LEFT, -1, 14, Color("e8ddc7"))
+	draw_string(font, panel.position + Vector2(panel.size.x - 14 - 90, 184), "XP not tracked", HORIZONTAL_ALIGNMENT_RIGHT, 90, 11, Color("84938a"))
+
+
+func _creature_state_text(token: CreatureToken) -> String:
+	if token.is_sleeping:
+		return "Sleeping"
+	if token == mole_token and active_dig_cell != NO_CELL:
+		return "Digging"
+	if not token.rest_active and (token.needs_energy_rest() or token.needs_health_rest()):
+		var blocker := _rest_blocker(token)
+		if not blocker.is_empty():
+			return blocker
+	match token.behaviour_action:
+		CreatureBrain.Action.REST:
+			return "Going to rest"
+		CreatureBrain.Action.EAT:
+			return "Seeking food"
+		CreatureBrain.Action.ATTACK:
+			return "Attacking"
+		CreatureBrain.Action.CHASE:
+			return "Chasing"
+		CreatureBrain.Action.FLEE:
+			return "Fleeing"
+	if token.manual_order_active or (token == mole_token and manual_move_active):
+		return "Moving"
+	if not token.waypoints.is_empty():
+		return "Wandering"
+	return "Idle"
+
+
+# Why a creature that wants to rest is not resting, for the panel.
+func _rest_blocker(token: CreatureToken) -> String:
+	if token.stats.lair_type == &"":
+		return ""
+	if not _detect_enemies(token).is_empty():
+		return "Can't rest: enemy"
+	if token.hunger >= CreatureBrain.STARVING_HUNGER:
+		return "Can't rest: starving"
+	if token.lair_retry_remaining > 0.0:
+		return "Can't rest: no lair"
+	return ""
+
+
+func _draw_object_panel(font: Font, view_size: Vector2) -> void:
+	var panel := _creature_panel_rect(view_size)
+	draw_rect(panel, Color(0.067, 0.098, 0.122, 0.92))
+	draw_rect(panel, Color("84938a"), false, 1.0)
+	var lines: Array[String] = []
+	var title := ""
+	var kind := ""
+	var lair := inspected_object as LairObject
+	var food := inspected_object as FoodObject
+	if lair != null:
+		title = String(lair.definition.id).capitalize().replace("_", " ")
+		kind = "Lair"
+		var occupant := lair.occupant
+		if occupant != null and is_instance_valid(occupant) and not occupant.is_dead:
+			lines.append("Occupied by %s" % _creature_label(occupant))
+			lines.append("Sleeping" if occupant.is_sleeping else "Reserved, not yet arrived")
+			lines.append("Will not fade while in use")
+		else:
+			lines.append("Vacant")
+			lines.append("Fades in %d s" % ceili(lair.definition.fade_seconds - lair.vacant_seconds))
+		lines.append("Used by: %s" % String(lair.definition.lair_type).capitalize().replace("_", " "))
+		lines.append("Size: %.2f m" % lair.definition.size_m)
+	elif food != null:
+		title = String(food.definition.id).capitalize()
+		kind = "Food"
+		lines.append("Restores %d%% food" % roundi(food.definition.nutrition * 100.0))
+		lines.append("Spreads again in %d s" % ceili(maxf(food.spread_remaining, 0.0)))
+		lines.append("Grows within %d tiles of %s" % [food.definition.water_reach_cells, String(food.definition.grows_near_terrain)])
+	draw_string(font, panel.position + Vector2(14, 28), title, HORIZONTAL_ALIGNMENT_LEFT, panel.size.x - 28, 18, Color("f1dfbd"))
+	draw_string(font, panel.position + Vector2(14, 47), kind, HORIZONTAL_ALIGNMENT_LEFT, -1, 12, Color("b5c0b7"))
+	for index in lines.size():
+		draw_string(font, panel.position + Vector2(14, 72.0 + index * 22.0), lines[index], HORIZONTAL_ALIGNMENT_LEFT, panel.size.x - 28, 13, Color("e8ddc7"))
+
+
+func _draw_panel_bar(
+	font: Font, panel: Rect2, top: float, label: String, fraction: float, value_text: String, color: Color, placeholder := false, critical := false
+) -> void:
+	var origin := panel.position + Vector2(14, top)
+	var flash := critical and CreatureToken.flash_on()
+	if critical:
+		color = Color("ff3b30") if flash else Color("8f1d18")
+	draw_string(font, origin + Vector2(0, 10), label, HORIZONTAL_ALIGNMENT_LEFT, -1, 12, Color("ff6b60") if flash else Color("b5c0b7"))
+	var bar := Rect2(origin + Vector2(0, 16), Vector2(panel.size.x - 28, 8))
+	draw_rect(bar, Color("172027"))
+	if not placeholder:
+		draw_rect(Rect2(bar.position, Vector2(bar.size.x * clampf(fraction, 0.0, 1.0), bar.size.y)), color)
+	draw_rect(bar, Color("ff3b30") if flash else Color("84938a"), false, 1.0)
+	draw_string(font, origin + Vector2(panel.size.x - 28 - 110, 10), value_text, HORIZONTAL_ALIGNMENT_RIGHT, 110, 11, Color("84938a") if placeholder else Color("e8ddc7"))
+
+
 func _draw_button(rect: Rect2, label: String, active: bool) -> void:
 	var fill := Color("795f43") if active else Color("29363b")
 	draw_rect(rect, fill)
@@ -398,7 +734,7 @@ func _draw_button(rect: Rect2, label: String, active: bool) -> void:
 func _input(event: InputEvent) -> void:
 	if event is InputEventKey:
 		if event.pressed and not event.echo and event.keycode == KEY_ESCAPE:
-			if selected_creature != null:
+			if selected_creature != null or inspected_object != null:
 				_deselect_creature()
 				_sync_creature_layer()
 				queue_redraw()
@@ -454,6 +790,8 @@ func _can_pan_from(screen_position: Vector2) -> bool:
 		return false
 	if screen_position.y > get_viewport_rect().size.y - 48.0:
 		return false
+	if _has_info_panel() and _creature_panel_rect(get_viewport_rect().size).has_point(screen_position):
+		return false
 	return true
 
 
@@ -479,6 +817,8 @@ func _handle_left_click(click: Vector2) -> void:
 		view_offset = Vector2.ZERO
 		_update_canvas_transform()
 		return
+	if _has_info_panel() and _creature_panel_rect(get_viewport_rect().size).has_point(click):
+		return
 	if not game_outcome.is_empty():
 		return
 	var world_click := get_viewport().canvas_transform.affine_inverse() * click
@@ -489,6 +829,11 @@ func _handle_left_click(click: Vector2) -> void:
 		else:
 			_select_creature(clicked_creature)
 		_sync_creature_layer()
+		queue_redraw()
+		return
+	var clicked_object := _object_at_position(world_click) if selected_creature == null else null
+	if clicked_object != null:
+		_inspect_object(null if clicked_object == inspected_object else clicked_object)
 		queue_redraw()
 		return
 	if selected_creature == null:
@@ -512,7 +857,9 @@ func _handle_left_click(click: Vector2) -> void:
 		_toggle_dig_order(cell)
 	elif _is_diggable_type(tile_type):
 		status_text = "%s cannot dig. Click open ground to move it." % _creature_label(selected_creature)
-	elif not _is_walkable_type(tile_type):
+	elif tile_type == "water" and not selected_creature.stats.can_traverse_water:
+		status_text = "%s cannot enter water." % _creature_label(selected_creature)
+	elif not _is_walkable_type(tile_type) and tile_type != "water":
 		status_text = "%s cannot be dug." % tile_type.capitalize()
 	elif selected_creature == mole_token:
 		_move_mole_to(cell, world_click)
@@ -521,7 +868,41 @@ func _handle_left_click(click: Vector2) -> void:
 	queue_redraw()
 
 
+func _object_at_position(point: Vector2) -> Node2D:
+	var best: Node2D
+	var best_distance := INF
+	for lair in lair_objects:
+		var reach := maxf(14.0, lair.definition.size_m * TILE_WIDTH * 0.5 * 1.2)
+		var distance := point.distance_to(lair.global_position)
+		if lair.visible and distance <= reach and distance < best_distance:
+			best = lair
+			best_distance = distance
+	for food in food_objects:
+		var distance := point.distance_to(food.global_position + Vector2(0.0, -5.0))
+		if food.visible and distance <= 11.0 and distance < best_distance:
+			best = food
+			best_distance = distance
+	return best
+
+
+func _inspect_object(target: Node2D) -> void:
+	_set_inspected(target)
+	if target != null:
+		status_text = "Inspecting a %s." % String((target as Object).get("definition").id).replace("_", " ")
+
+
+func _set_inspected(target: Node2D) -> void:
+	if _inspected_object_valid():
+		inspected_object.set("inspected", false)
+		inspected_object.queue_redraw()
+	inspected_object = target
+	if target != null:
+		target.set("inspected", true)
+		target.queue_redraw()
+
+
 func _select_creature(token: CreatureToken) -> void:
+	_set_inspected(null)
 	selected_creature = token
 	tracked_creature = token if token.definition.faction == &"denizen" else null
 	status_text = "%s selected. Click open ground to move it." % _creature_label(token)
@@ -529,6 +910,7 @@ func _select_creature(token: CreatureToken) -> void:
 
 func _deselect_creature() -> void:
 	var previous := selected_creature
+	_set_inspected(null)
 	selected_creature = null
 	tracked_creature = null
 	if previous != null:
@@ -648,7 +1030,7 @@ func _available_position_in_cell(
 			continue
 		if (
 			navigator.has_room_for_creature(token, candidate)
-			and grid.has_terrain_clearance(candidate, token.physical_radius_pixels)
+			and navigator.grid_of(token).has_terrain_clearance(candidate, token.physical_radius_pixels)
 		):
 			return candidate
 	return Vector2.INF
@@ -665,6 +1047,7 @@ func _position_candidates_in_cell(cell: Vector2i, preferred_position: Vector2) -
 
 
 func _toggle_dig_order(cell: Vector2i) -> void:
+	_stop_mole_idle_wander()
 	if dig_orders.has(cell):
 		dig_orders.erase(cell)
 		dig_assignment_failed = false
@@ -690,8 +1073,9 @@ func _toggle_dig_order(cell: Vector2i) -> void:
 
 
 func _move_mole_to(cell: Vector2i, destination_position: Vector2) -> void:
-	if not grid.is_walkable(cell):
+	if not navigator.grid_of(mole_token).is_walkable(cell):
 		return
+	_stop_mole_idle_wander()
 	var target_position := _available_position_in_cell(mole_token, cell, destination_position)
 	if not target_position.is_finite():
 		status_text = "That tile has no safe position for the Magic Mole."
@@ -739,6 +1123,24 @@ func _move_mole_to(cell: Vector2i, destination_position: Vector2) -> void:
 	)
 
 
+# True if the creature's current terrain allows the action (see CreatureAction).
+func _can_perform(token: CreatureToken, action: StringName) -> bool:
+	return not grid.is_water(grid.screen_to_cell(token.global_position)) or token.stats.can_act_in_water(action)
+
+
+func _cancel_active_dig() -> void:
+	active_dig_cell = NO_CELL
+	dig_progress = 0.0
+	dig_assignment_failed = true
+	mole_token.set_dig_animation(false, Vector2.DOWN, 0.0)
+
+
+func _can_dig_from(approach: Vector2i) -> bool:
+	if not navigator.grid_of(mole_token).is_walkable(approach):
+		return false
+	return not grid.is_water(approach) or mole_token.stats.can_act_in_water(CreatureAction.DIG)
+
+
 func _assign_next_dig() -> void:
 	if (
 		active_dig_cell != NO_CELL
@@ -757,7 +1159,7 @@ func _assign_next_dig() -> void:
 			continue
 		for offset in DIG_APPROACH_DIRECTIONS:
 			var approach: Vector2i = rock_cell + offset
-			if not grid.is_walkable(approach):
+			if not _can_dig_from(approach):
 				continue
 			var approach_position := _dig_approach_position(approach, rock_cell)
 			if not approach_position.is_finite():
@@ -859,7 +1261,7 @@ func _dig_approach_position(approach: Vector2i, rock_cell: Vector2i) -> Vector2:
 		if (
 			grid.screen_to_cell(candidate) == approach
 			and navigator.has_room_for_creature(mole_token, candidate)
-			and grid.has_terrain_clearance(candidate, mole_token.physical_radius_pixels)
+			and navigator.grid_of(mole_token).has_terrain_clearance(candidate, mole_token.physical_radius_pixels)
 		):
 			return candidate
 	return Vector2.INF
@@ -993,44 +1395,77 @@ func _process_combat_creatures(delta: float) -> void:
 	var time_step := delta * speed_options[speed_index]
 	for token in creature_tokens:
 		token.is_moving = false
-		if token.is_dead or not token.visible:
+		if token.is_dead:
 			continue
-		token.attack_cooldown_remaining = maxf(0.0, token.attack_cooldown_remaining - time_step)
 		if token.is_exiting_gate:
+			# Emerging from a Gate does not depend on what the player can see.
+			token.attack_cooldown_remaining = maxf(0.0, token.attack_cooldown_remaining - time_step)
 			if not token.waypoints.is_empty():
 				_advance_creature(token, time_step)
 			if token.waypoints.is_empty():
 				token.is_exiting_gate = false
 				token.gate_exit_start_cell = NO_CELL
 			continue
+		token.attack_cooldown_remaining = maxf(0.0, token.attack_cooldown_remaining - time_step)
+		if token.manual_order_active and _wants_rest(token):
+			# Needing rest outranks a player order.
+			token.manual_order_active = false
+			token.waypoints.clear()
+			navigator.cancel_route_request(token)
 		if token.manual_order_active:
+			_end_rest(token)
+			brain.reset_idle_behavior(token)
+			token.target_memory_remaining = 0.0
+			token.combat_target_id = 0
+			token.combat_target_cell = NO_CELL
+			token.last_known_route_cell = NO_CELL
 			if not token.waypoints.is_empty():
 				_advance_creature(token, time_step)
 			continue
+		token.lair_retry_remaining = maxf(0.0, token.lair_retry_remaining - time_step)
 		var decision := brain.decide(token, time_step)
+		if decision.action != CreatureBrain.Action.REST and token.rest_active:
+			_end_rest(token)
 		match decision.action:
+			CreatureBrain.Action.REST:
+				_begin_behaviour(token, decision.action)
+				_rest_in_lair(token)
 			CreatureBrain.Action.ATTACK:
 				_begin_behaviour(token, decision.action)
 				token.combat_target_id = decision.target.get_instance_id()
 				token.combat_target_cell = decision.target.cell
 				token.waypoints.clear()
 				navigator.cancel_route_request(token)
-				if token.attack_cooldown_remaining <= 0.0:
+				if token.attack_cooldown_remaining <= 0.0 and _can_perform(token, CreatureAction.MELEE):
 					_perform_attack(token, decision.target)
 			CreatureBrain.Action.CHASE:
 				_begin_behaviour(token, decision.action)
-				_chase_target(token, decision.target)
+				if decision.target != null:
+					_chase_target(token, decision.target)
+				elif decision.destination != NO_CELL:
+					_chase_last_seen_target(token, decision.destination)
 			CreatureBrain.Action.FLEE:
 				_begin_behaviour(token, decision.action)
+				token.last_known_route_cell = NO_CELL
 				if decision.destination != NO_CELL:
 					_start_route_to_cell(token, decision.destination, token.stats.run_speed)
+			CreatureBrain.Action.EAT:
+				_begin_behaviour(token, decision.action)
+				_seek_food(token, decision.food)
 			CreatureBrain.Action.IDLE:
 				# A chase or flight ends when nothing is left to chase or flee from.
-				if token.behaviour_action in [CreatureBrain.Action.CHASE, CreatureBrain.Action.FLEE, CreatureBrain.Action.ATTACK]:
+				if (
+					decision.stop_movement
+					or (
+						token.behaviour_action
+						in [CreatureBrain.Action.CHASE, CreatureBrain.Action.FLEE, CreatureBrain.Action.ATTACK, CreatureBrain.Action.EAT]
+					)
+				):
 					token.waypoints.clear()
 					navigator.cancel_route_request(token)
 					token.combat_target_id = 0
 					token.combat_target_cell = NO_CELL
+					token.last_known_route_cell = NO_CELL
 				_begin_behaviour(token, decision.action)
 				if decision.destination != NO_CELL:
 					_start_route_to_cell(token, decision.destination, token.stats.walk_speed)
@@ -1060,6 +1495,7 @@ func _start_route_to_cell(token: CreatureToken, destination: Vector2i, speed: fl
 
 func _chase_target(token: CreatureToken, target: CreatureToken) -> void:
 	token.movement_speed = token.stats.run_speed
+	token.last_known_route_cell = NO_CELL
 	var target_id := target.get_instance_id()
 	if (
 		token.combat_target_id == target_id
@@ -1082,16 +1518,463 @@ func _chase_target(token: CreatureToken, target: CreatureToken) -> void:
 	_start_route_to_cell(token, destination, token.stats.run_speed)
 
 
+func _chase_last_seen_target(token: CreatureToken, destination: Vector2i) -> void:
+	token.movement_speed = token.stats.run_speed
+	if token.cell == destination:
+		token.target_memory_remaining = 0.0
+		return
+	if (
+		token.last_known_route_cell == destination
+		and (not token.waypoints.is_empty() or navigator.has_route_request(token))
+	):
+		return
+	token.waypoints.clear()
+	navigator.cancel_route_request(token)
+	token.last_known_route_cell = destination
+	var target_position := _available_position_in_cell(
+		token, destination, grid.cell_to_screen(destination)
+	)
+	if not target_position.is_finite():
+		token.target_memory_remaining = 0.0
+		return
+	navigator.request_route(
+		token,
+		destination,
+		target_position,
+		func(route: Array[Vector2]) -> void:
+			token.waypoints = route
+			if route.is_empty():
+				token.target_memory_remaining = 0.0
+	)
+
+
 func _advance_creature(token: CreatureToken, delta: float) -> void:
-	navigator.advance_along_waypoints(token, token.waypoints, delta, token.movement_speed)
+	if token.visible:
+		navigator.advance_along_waypoints(token, token.waypoints, delta, token.movement_speed)
+	else:
+		_advance_hidden_creature(token, delta)
 	var new_cell := grid.screen_to_cell(token.global_position)
-	if new_cell != token.cell and grid.is_walkable(new_cell):
+	if new_cell != token.cell and navigator.grid_of(token).is_walkable(new_cell):
 		token.cell = new_cell
 		vision_dirty = true
 	if token.manual_order_active and token.waypoints.is_empty():
 		token.manual_order_active = false
 		if token == selected_creature:
 			status_text = "%s reached the selected position." % _creature_label(token)
+
+
+# Creatures the player cannot see still follow their routes at their real speed,
+# but without steering or creature avoidance, so they arrive on time cheaply.
+func _advance_hidden_creature(token: CreatureToken, delta: float) -> void:
+	var remaining_distance := token.movement_speed * delta * navigator.terrain_speed_multiplier(token)
+	while remaining_distance > 0.0 and not token.waypoints.is_empty():
+		var offset: Vector2 = token.waypoints[0] - token.global_position
+		var distance := offset.length()
+		if distance <= remaining_distance:
+			token.global_position = token.waypoints.pop_front()
+			remaining_distance -= distance
+		else:
+			token.global_position += offset / distance * remaining_distance
+			remaining_distance = 0.0
+	navigator.update_creature_bucket(token)
+
+
+func _register_scene_food() -> void:
+	var decorations := get_node_or_null("Level/Decorations")
+	if decorations == null:
+		return
+	for child in decorations.get_children():
+		var food := child as FoodObject
+		if food == null or food.definition == null:
+			continue
+		var local_position := object_layer.to_local(food.global_position)
+		var food_cell := object_layer.local_to_map(local_position)
+		var offset := local_position - object_layer.map_to_local(food_cell)
+		food.global_position = grid.cell_to_screen(food_cell) + offset
+		food.cell = food_cell
+		food.reset_spread_timer()
+		food.hide()
+		food_objects.append(food)
+
+
+func _spawn_food(definition: FoodDefinition, world_position: Vector2) -> FoodObject:
+	var food := definition.scene.instantiate() as FoodObject
+	if food == null:
+		push_error("Food scene for %s does not use FoodObject." % definition.id)
+		return null
+	food.definition = definition
+	$Level/Decorations.add_child(food)
+	food.global_position = world_position
+	food.cell = grid.screen_to_cell(world_position)
+	food.reset_spread_timer()
+	food.visible = visible_cells.has(food.cell)
+	food_objects.append(food)
+	return food
+
+
+func _process_food(time_step: float) -> void:
+	_process_spontaneous_food(time_step)
+	for food in food_objects.duplicate():
+		food.spread_remaining -= time_step
+		if food.spread_remaining > 0.0:
+			continue
+		food.reset_spread_timer()
+		_try_spread_food(food)
+
+
+func _process_spontaneous_food(time_step: float) -> void:
+	if not spontaneous_food_enabled:
+		return
+	# Scanning the map is costly, so roll in batches of about a second.
+	spontaneous_food_elapsed += time_step
+	if spontaneous_food_elapsed < SPONTANEOUS_FOOD_INTERVAL:
+		return
+	time_step = spontaneous_food_elapsed
+	spontaneous_food_elapsed = 0.0
+	for definition: Variant in ELEMENT_CATALOG.objects:
+		var food_definition: FoodDefinition = definition as FoodDefinition
+		if food_definition == null or food_definition.spontaneous_seconds_average <= 0.0:
+			continue
+		var eligible := _spontaneous_food_cells(food_definition)
+		# Each eligible tile independently has a 1 in average-seconds chance per second.
+		var expected: float = float(spontaneous_food_expected.get(food_definition.id, 0.0))
+		expected += eligible.size() * time_step / food_definition.spontaneous_seconds_average
+		while expected > 0.0 and not eligible.is_empty():
+			if randf() < minf(expected, 1.0):
+				var index := randi_range(0, eligible.size() - 1)
+				_spawn_spontaneous_food(food_definition, eligible[index])
+				eligible.remove_at(index)
+			expected -= 1.0
+		spontaneous_food_expected[food_definition.id] = maxf(expected, 0.0) if not eligible.is_empty() else 0.0
+
+
+# Open ground directly beside water that holds no food yet, while under the population cap.
+func _spontaneous_food_cells(definition: FoodDefinition) -> Array[Vector2i]:
+	var result: Array[Vector2i] = []
+	var count := 0
+	var occupied := {}
+	for food in food_objects:
+		occupied[food.cell] = true
+		if food.definition == definition:
+			count += 1
+	if count >= definition.max_count:
+		return result
+	var seen := {}
+	for cell in cells:
+		if cells[cell] != String(definition.grows_near_terrain):
+			continue
+		for x_offset in range(-1, 2):
+			for y_offset in range(-1, 2):
+				var shore: Vector2i = cell + Vector2i(x_offset, y_offset)
+				if seen.has(shore) or occupied.has(shore):
+					continue
+				seen[shore] = true
+				if grid.is_walkable(shore) and not _object_blocks_movement(shore):
+					result.append(shore)
+	return result
+
+
+func _spawn_spontaneous_food(definition: FoodDefinition, cell: Vector2i) -> void:
+	for attempt in 6:
+		var offset := Vector2(randf_range(-12.0, 12.0), randf_range(-6.0, 6.0))
+		var candidate := grid.cell_to_screen(cell) + offset
+		if grid.screen_to_cell(candidate) == cell and _can_grow_food_at(definition, candidate):
+			_spawn_food(definition, candidate)
+			return
+
+
+func _try_spread_food(parent: FoodObject) -> void:
+	var definition := parent.definition
+	var count := 0
+	for food in food_objects:
+		if food.definition == definition:
+			count += 1
+	if count >= definition.max_count:
+		return
+	var reach := definition.spread_radius_cells * TILE_WIDTH * 0.5
+	for attempt in FOOD_SPREAD_ATTEMPTS:
+		var angle := randf() * TAU
+		var distance := randf_range(minf(definition.min_spacing_pixels, reach), reach)
+		var candidate := parent.global_position + Vector2(cos(angle), sin(angle) * 0.5) * distance
+		if _can_grow_food_at(definition, candidate):
+			_spawn_food(definition, candidate)
+			return
+
+
+func _can_grow_food_at(definition: FoodDefinition, world_position: Vector2) -> bool:
+	var food_cell := grid.screen_to_cell(world_position)
+	if (
+		not grid.inside_map(food_cell)
+		or not grid.is_walkable(food_cell)
+		or _object_blocks_movement(food_cell)
+		or not grid.has_terrain_clearance(world_position, 3.0)
+		or not _is_terrain_near(food_cell, definition.grows_near_terrain, definition.water_reach_cells)
+	):
+		return false
+	var minimum_squared := definition.min_spacing_pixels * definition.min_spacing_pixels
+	for food in food_objects:
+		if food.global_position.distance_squared_to(world_position) < minimum_squared:
+			return false
+	return true
+
+
+func _is_terrain_near(cell: Vector2i, terrain_id: StringName, reach: int) -> bool:
+	for x_offset in range(-reach, reach + 1):
+		for y_offset in range(-reach, reach + 1):
+			if cells.get(cell + Vector2i(x_offset, y_offset), "void") == String(terrain_id):
+				return true
+	return false
+
+
+func _find_food_for(token: CreatureToken) -> FoodObject:
+	var best: FoodObject
+	var best_distance := float(token.stats.food_search_radius_cells) * TILE_WIDTH
+	for food in food_objects:
+		if not token.stats.diet.has(food.definition.id):
+			continue
+		var distance := token.global_position.distance_to(food.global_position)
+		if distance >= best_distance:
+			continue
+		if not navigator.grid_of(token).may_be_reachable(token.cell, food.cell, token.physical_radius_pixels):
+			continue
+		best = food
+		best_distance = distance
+	return best
+
+
+func _seek_food(token: CreatureToken, food: FoodObject) -> void:
+	var food_id := food.get_instance_id()
+	var distance := token.global_position.distance_to(food.global_position)
+	var has_route := not token.waypoints.is_empty() or navigator.has_route_request(token)
+	if distance <= token.physical_radius_pixels + FOOD_EAT_REACH or (
+		token.food_target_id == food_id
+		and not has_route
+		and distance <= token.physical_radius_pixels + FOOD_ARRIVAL_REACH
+	):
+		_eat_food(token, food)
+		return
+	token.movement_speed = token.stats.walk_speed
+	if token.food_target_id == food_id and has_route:
+		return
+	token.food_target_id = food_id
+	token.waypoints.clear()
+	navigator.cancel_route_request(token)
+	navigator.request_route(
+		token,
+		food.cell,
+		food.global_position,
+		func(route: Array[Vector2]) -> void:
+			token.waypoints = route
+			if route.is_empty():
+				token.food_retry_remaining = FOOD_RETRY_SECONDS
+				token.food_target_id = 0
+	)
+
+
+func _eat_food(token: CreatureToken, food: FoodObject) -> void:
+	token.hunger = maxf(0.0, token.hunger - food.definition.nutrition)
+	token.food_target_id = 0
+	token.waypoints.clear()
+	navigator.cancel_route_request(token)
+	food_objects.erase(food)
+	food.queue_free()
+	if token == selected_creature:
+		status_text = "%s eats a %s." % [_creature_label(token), String(food.definition.id)]
+
+
+# --- Lairs ---
+
+
+func _rest_in_lair(token: CreatureToken) -> void:
+	token.rest_active = true
+	if token.is_sleeping:
+		return
+	if token.lair == null or not is_instance_valid(token.lair) or not token.lair.is_free_for(token):
+		token.lair = null
+		_choose_lair(token)
+		if token.lair == null and token.lair_build_cell == NO_CELL:
+			token.rest_active = false
+			token.lair_retry_remaining = LAIR_RETRY_SECONDS
+			_begin_behaviour(token, CreatureBrain.Action.IDLE)
+			if token == selected_creature:
+				status_text = "%s cannot find or make a lair." % _creature_label(token)
+			return
+	var target_cell: Vector2i = token.lair.cell if token.lair != null else token.lair_build_cell
+	var target_position: Vector2 = (
+		token.lair.global_position if token.lair != null else grid.cell_to_screen(target_cell)
+	)
+	if token.global_position.distance_to(target_position) <= LAIR_REACH:
+		_settle_in_lair(token, target_cell, target_position)
+		return
+	token.movement_speed = token.stats.walk_speed
+	if not token.waypoints.is_empty() or navigator.has_route_request(token):
+		return
+	navigator.request_route(
+		token,
+		target_cell,
+		target_position,
+		func(route: Array[Vector2]) -> void:
+			token.waypoints = route
+			if route.is_empty() and token.global_position.distance_to(target_position) > LAIR_REACH:
+				_abandon_lair(token)
+	)
+
+
+# Claims the nearest free lair of the creature's type within reach, else picks a corner to build one.
+func _choose_lair(token: CreatureToken) -> void:
+	var best: LairObject
+	var best_distance := INF
+	var radius := float(token.stats.lair_search_radius_cells) * TILE_WIDTH
+	for lair in lair_objects:
+		if lair.definition.lair_type != token.stats.lair_type or not lair.is_free_for(token):
+			continue
+		var distance := token.global_position.distance_to(lair.global_position)
+		if distance <= radius and distance < best_distance:
+			best = lair
+			best_distance = distance
+	if best != null:
+		best.occupant = token
+		token.lair = best
+		token.lair_build_cell = NO_CELL
+		return
+	token.lair_build_cell = _find_lair_site(token)
+
+
+func _lair_definition_for(lair_type: StringName) -> LairDefinition:
+	for definition: Variant in ELEMENT_CATALOG.objects:
+		var lair_definition: LairDefinition = definition as LairDefinition
+		if lair_definition != null and lair_definition.lair_type == lair_type:
+			return lair_definition
+	return null
+
+
+func _lair_count(lair_type: StringName) -> int:
+	var count := 0
+	for lair in lair_objects:
+		if lair.definition.lair_type == lair_type:
+			count += 1
+	return count
+
+
+# The most enclosed open cell in reach (most walled neighbours, nearest among equals); NO_CELL when the type is at its cap or no site is free.
+func _find_lair_site(token: CreatureToken) -> Vector2i:
+	var definition := _lair_definition_for(token.stats.lair_type)
+	if definition == null or _lair_count(definition.lair_type) >= definition.max_count:
+		return NO_CELL
+	var radius := token.stats.lair_search_radius_cells
+	var best := NO_CELL
+	var best_score := -INF
+	for x_offset in range(-radius, radius + 1):
+		for y_offset in range(-radius, radius + 1):
+			var candidate: Vector2i = token.cell + Vector2i(x_offset, y_offset)
+			if not _is_lair_site(candidate):
+				continue
+			var walls := _wall_neighbours(candidate)
+			var distance := Vector2(x_offset, y_offset).length()
+			# Each extra wall outweighs any difference in distance within the search radius.
+			var score := walls * LAIR_WALL_WEIGHT - distance
+			if score > best_score:
+				best_score = score
+				best = candidate
+	return best
+
+
+func _is_lair_site(cell: Vector2i) -> bool:
+	if (
+		not grid.inside_map(cell)
+		or cells.get(cell, "void") != "open"
+		or not grid.is_walkable(cell)
+		or _object_blocks_movement(cell)
+	):
+		return false
+	for lair in lair_objects:
+		if maxi(absi(lair.cell.x - cell.x), absi(lair.cell.y - cell.y)) < LAIR_MIN_SPACING_CELLS:
+			return false
+	for token in creature_tokens:
+		if token.lair_build_cell == cell:
+			return false
+	return true
+
+
+func _wall_neighbours(cell: Vector2i) -> int:
+	var walls := 0
+	for x_offset in range(-1, 2):
+		for y_offset in range(-1, 2):
+			if x_offset == 0 and y_offset == 0:
+				continue
+			var terrain: String = cells.get(cell + Vector2i(x_offset, y_offset), "void")
+			if terrain != "open" and terrain != "water":
+				walls += 1
+	return walls
+
+
+func _settle_in_lair(token: CreatureToken, cell: Vector2i, position: Vector2) -> void:
+	if token.lair == null:
+		var definition := _lair_definition_for(token.stats.lair_type)
+		if definition == null or _lair_count(definition.lair_type) >= definition.max_count:
+			_abandon_lair(token)
+			return
+		token.lair = _spawn_lair(definition, position)
+		token.lair.occupant = token
+	token.lair_build_cell = NO_CELL
+	token.waypoints.clear()
+	navigator.cancel_route_request(token)
+	token.is_sleeping = true
+	token.refresh_need_icon()
+	if token == selected_creature:
+		status_text = "%s goes to sleep." % _creature_label(token)
+
+
+func _abandon_lair(token: CreatureToken) -> void:
+	if token.lair != null and is_instance_valid(token.lair) and token.lair.occupant == token:
+		token.lair.occupant = null
+	token.lair = null
+	token.lair_build_cell = NO_CELL
+	token.rest_active = false
+	token.lair_retry_remaining = LAIR_RETRY_SECONDS
+	_begin_behaviour(token, CreatureBrain.Action.IDLE)
+
+
+func _end_rest(token: CreatureToken) -> void:
+	if not token.rest_active and not token.is_sleeping and token.lair == null:
+		return
+	if token.lair != null and is_instance_valid(token.lair) and token.lair.occupant == token:
+		token.lair.occupant = null
+	token.lair = null
+	token.lair_build_cell = NO_CELL
+	var was_travelling := token.rest_active and not token.is_sleeping
+	token.rest_active = false
+	token.is_sleeping = false
+	token.refresh_need_icon()
+	if was_travelling:
+		token.waypoints.clear()
+		navigator.cancel_route_request(token)
+
+
+func _spawn_lair(definition: LairDefinition, world_position: Vector2) -> LairObject:
+	var lair := definition.scene.instantiate() as LairObject
+	if lair == null:
+		push_error("Lair scene for %s does not use LairObject." % definition.id)
+		return null
+	lair.definition = definition
+	$Level/Decorations.add_child(lair)
+	lair.global_position = world_position
+	lair.cell = grid.screen_to_cell(world_position)
+	lair.visible = visible_cells.has(lair.cell)
+	lair_objects.append(lair)
+	return lair
+
+
+func _process_lairs(time_step: float) -> void:
+	for lair in lair_objects.duplicate():
+		if not lair.is_free_for(null):
+			lair.vacant_seconds = 0.0
+			continue
+		lair.occupant = null
+		lair.vacant_seconds += time_step
+		if lair.vacant_seconds >= lair.definition.fade_seconds:
+			lair_objects.erase(lair)
+			lair.queue_free()
 
 
 func _detect_enemies(token: CreatureToken) -> Array[CreatureToken]:
@@ -1103,7 +1986,6 @@ func _detect_enemies(token: CreatureToken) -> Array[CreatureToken]:
 			candidate == token
 			or candidate.is_dead
 			or candidate.is_exiting_gate
-			or not candidate.visible
 			or candidate.definition.faction == token.definition.faction
 		):
 			continue
@@ -1128,6 +2010,14 @@ func _all_live_creatures() -> Array[CreatureToken]:
 		if not token.is_dead:
 			result.append(token)
 	return result
+
+
+func _advance_death_animations(time_step: float) -> void:
+	if mole_token.death_animation_active:
+		mole_token.advance_death_animation(time_step)
+	for token in creature_tokens:
+		if token.death_animation_active:
+			token.advance_death_animation(time_step)
 
 
 func _perform_attack(attacker: CreatureToken, target: CreatureToken) -> void:
@@ -1157,23 +2047,49 @@ func _perform_attack(attacker: CreatureToken, target: CreatureToken) -> void:
 	else:
 		status_text = "%s hits %s for %.0f damage." % [attacker_name, target_name, damage]
 	if defeated:
-		target.waypoints.clear()
-		if tracked_creature == target:
-			tracked_creature = null
-		if selected_creature == target:
-			selected_creature = null
-		if target == mole_token:
-			mole_present = false
-			if selected_creature == mole_token:
-				selected_creature = null
-			mole_token.waypoints.clear()
-			status_text = "The Magic Mole has been defeated."
-		else:
-			status_text += " %s is defeated." % target_name
-		if _living_denizen_count() == 0:
-			game_outcome = "The Adventurers win."
-			status_text = "All Denizens have been defeated."
-		_update_vision()
+		_handle_defeat(target, status_text + " %s is defeated." % target_name, "The Magic Mole has been defeated.")
+
+
+# Shared clean-up after a creature dies, whatever killed it.
+func _handle_defeat(target: CreatureToken, message: String, mole_message: String) -> void:
+	status_text = message
+	_end_rest(target)
+	navigator.cancel_route_request(target)
+	target.waypoints.clear()
+	if tracked_creature == target:
+		tracked_creature = null
+	if selected_creature == target:
+		selected_creature = null
+	if target == mole_token:
+		mole_present = false
+		status_text = mole_message
+	if _living_denizen_count() == 0:
+		game_outcome = "The Adventurers win."
+		status_text = "All Denizens have been defeated."
+	_update_vision()
+
+
+# A creature whose food or energy runs out dies.
+func _exertion_of(token: CreatureToken) -> float:
+	var exertion := 1.0
+	if token == mole_token and active_dig_cell != NO_CELL:
+		exertion = token.stats.dig_exertion
+	if token.behaviour_action in [CreatureBrain.Action.ATTACK, CreatureBrain.Action.CHASE, CreatureBrain.Action.FLEE]:
+		exertion = maxf(exertion, token.stats.fight_exertion)
+	return exertion
+
+
+func _check_needs_deaths() -> void:
+	for token in _all_live_creatures():
+		var cause := ""
+		if token.hunger >= 1.0:
+			cause = "starved"
+		elif token.fatigue >= 1.0:
+			cause = "collapsed from exhaustion"
+		if cause == "" or not token.receive_damage(token.current_health):
+			continue
+		var label := _creature_label(token)
+		_handle_defeat(token, "%s %s." % [label, cause], "The Magic Mole %s." % cause)
 
 
 func _spawn_combat_effect(effect_position: Vector2, is_damage: bool, direction: Vector2) -> void:
@@ -1207,19 +2123,19 @@ func _creature_label(token: CreatureToken) -> String:
 func _approach_cell(token: CreatureToken, target: CreatureToken) -> Vector2i:
 	for offset in NavigationGrid.PATH_DIRECTIONS:
 		var current_cell: Vector2i = target.cell + offset
-		if current_cell == token.cell and grid.can_traverse(target.cell, current_cell):
+		if current_cell == token.cell and navigator.grid_of(token).can_traverse(target.cell, current_cell):
 			return current_cell
 
 	var best_cell := NO_CELL
 	var best_distance := INF
 	for offset in NavigationGrid.PATH_DIRECTIONS:
 		var candidate: Vector2i = target.cell + offset
-		if not grid.can_traverse(target.cell, candidate):
+		if not navigator.grid_of(token).can_traverse(target.cell, candidate):
 			continue
 		var distance := token.global_position.distance_squared_to(grid.cell_to_screen(candidate))
 		if (
 			distance < best_distance
-			and grid.may_be_reachable(token.cell, candidate, token.physical_radius_pixels)
+			and navigator.grid_of(token).may_be_reachable(token.cell, candidate, token.physical_radius_pixels)
 		):
 			best_distance = distance
 			best_cell = candidate
@@ -1236,7 +2152,7 @@ func _combat_approach_position(
 		if (
 			grid.screen_to_cell(candidate) != cell
 			or not navigator.has_room_for_creature(token, candidate)
-			or not grid.has_terrain_clearance(candidate, token.physical_radius_pixels)
+			or not navigator.grid_of(token).has_terrain_clearance(candidate, token.physical_radius_pixels)
 		):
 			continue
 		var distance := candidate.distance_squared_to(target.global_position)
@@ -1247,10 +2163,22 @@ func _combat_approach_position(
 
 
 func _sync_creature_layer() -> void:
-	mole_token.set_state(mole_token.global_position, mole_present and not mole_token.is_dead, selected_creature == mole_token and not mole_token.is_dead)
+	var mole_visible := mole_present and not mole_token.is_dead
+	if mole_token.death_animation_active:
+		mole_visible = true
+	mole_token.set_state(
+		mole_token.global_position, mole_visible, selected_creature == mole_token and not mole_token.is_dead
+	)
+	for food in food_objects:
+		food.visible = visible_cells.has(food.cell)
+	for lair in lair_objects:
+		lair.visible = visible_cells.has(lair.cell)
 	for token in creature_tokens:
 		if token.is_dead:
-			token.hide()
+			if token.death_animation_active:
+				token.set_state(token.global_position, true, false)
+			else:
+				token.hide()
 			continue
 		var token_visible := visible_cells.has(token.cell)
 		if token.is_exiting_gate and not token.waypoints.is_empty():
@@ -1310,6 +2238,7 @@ func _gate_exit_route(
 
 func _update_vision() -> void:
 	visible_cells.clear()
+	vision_sources.clear()
 	for cell in gate_objects:
 		var gate := gate_objects[cell] as GateObject
 		if gate.definition != null and gate.definition.provides_vision:
@@ -1328,6 +2257,8 @@ func _update_vision() -> void:
 
 
 func _reveal_vision_from(source: Vector2i, radius: int = VISION_RADIUS) -> void:
+	var seen: Array[Vector2i] = []
+	var seen_open := {source: true}
 	for y_offset in range(-radius, radius + 1):
 		for x_offset in range(-radius, radius + 1):
 			if x_offset * x_offset + y_offset * y_offset > radius * radius:
@@ -1337,18 +2268,49 @@ func _reveal_vision_from(source: Vector2i, radius: int = VISION_RADIUS) -> void:
 				continue
 			if not _has_line_of_sight(source, target):
 				continue
+			seen.append(target)
+			if not _terrain_blocks_vision(target):
+				seen_open[target] = true
+	for target in seen:
+		# A solid tile is only seen if some open tile beside it is seen; this hides
+		# rock that is merely touching a corner of the view.
+		if seen_open.has(target) or _is_face_visible(target, seen_open):
 			visible_cells[target] = true
+			var sources: Array = vision_sources.get(target, [])
+			sources.append(Vector3(source.x, source.y, radius))
+			vision_sources[target] = sources
 
 
+func _is_face_visible(target: Vector2i, seen_open: Dictionary) -> bool:
+	for offset in [Vector2i.LEFT, Vector2i.RIGHT, Vector2i.UP, Vector2i.DOWN]:
+		if seen_open.has(target + offset):
+			return true
+	return false
+
+
+# A ray is blocked by solid tiles in its path, or when it squeezes diagonally
+# between two solid tiles. Passing a single solid corner is allowed.
 func _has_line_of_sight(source: Vector2i, target: Vector2i) -> bool:
 	var ray := grid.grid_line(source, target)
-	# Rock is visible at the edge of sight but blocks vision beyond itself.
-	for index in range(1, ray.size() - 1):
-		var tile_type: String = cells.get(ray[index], "rock")
-		var definition := _terrain_definition(tile_type)
-		if tile_type == "void" or definition == null or definition.blocks_vision:
+	for index in range(1, ray.size()):
+		var previous := ray[index - 1]
+		var current := ray[index]
+		var step := current - previous
+		if step.x != 0 and step.y != 0:
+			var side_x := previous + Vector2i(step.x, 0)
+			var side_y := previous + Vector2i(0, step.y)
+			if _terrain_blocks_vision(side_x) and _terrain_blocks_vision(side_y):
+				return false
+		# Rock itself is visible, but it blocks vision beyond its face.
+		if index < ray.size() - 1 and _terrain_blocks_vision(current):
 			return false
 	return true
+
+
+func _terrain_blocks_vision(cell: Vector2i) -> bool:
+	var tile_type: String = cells.get(cell, "void")
+	var definition := _terrain_definition(tile_type)
+	return tile_type == "void" or definition == null or definition.blocks_vision
 
 
 func _is_idle(token: CreatureToken) -> bool:
